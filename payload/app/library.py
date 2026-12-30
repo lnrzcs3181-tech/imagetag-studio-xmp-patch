@@ -3131,6 +3131,111 @@ class Library:
         return {"moved": moved, "renamed": renamed, "roots": sorted(roots_used),
                 "dirs": dirs, "xmp_files": xmp_files, "errors": errors}
 
+    def move_images_to_destination(self, file_ids: Sequence[int], dest_dir: Path | str,
+                                   progress: Callable[[str, float], None] | None = None,
+                                   cancel: Callable[[], bool] | None = None) -> dict:
+        """右键“移动到…”：移动图片及同名 XMP，并同步数据库路径。"""
+        dest = Path(dest_dir).expanduser()
+        if not dest.is_dir():
+            raise ValueError(f"目标文件夹不存在：{dest}")
+        dest = dest.resolve()
+        rows = self.store.files_by_ids(file_ids)
+
+        # 找目标目录所属的已登记根；不在任何根下时自动登记，保证移动后的图片可检索。
+        containing = []
+        for root in self.store.list_roots():
+            root_path = Path(root["path"]).resolve()
+            try:
+                inside = dest == root_path or dest.is_relative_to(root_path)
+            except Exception:
+                inside = False
+            if inside:
+                containing.append((len(root_path.parts), int(root["id"]), root_path))
+        added_root = False
+        if containing:
+            _depth, root_id, root_path = max(containing)
+        else:
+            root_id = self.store.add_root(dest, label=dest.name)
+            root_path = dest
+            added_root = True
+
+        reserved: set[str] = set()
+        plan: list[dict] = []
+        skipped = 0
+        for row in rows:
+            src = Path(row["path"])
+            if not src.exists() or src.parent.resolve() == dest:
+                skipped += 1
+                continue
+            sidecars = self._xmp_sidecars_for_image(src)
+            target = dest / src.name
+            seq = 2
+            while True:
+                pairs = self._xmp_transfer_pairs(src, target, sidecars)
+                keys = {self._path_key(target), *(self._path_key(t) for _s, t in pairs)}
+                db_busy = self.store.one(
+                    "SELECT id FROM files WHERE path=? AND id<>?",
+                    (str(target.resolve()), int(row["id"])),
+                )
+                if (
+                    not target.exists()
+                    and db_busy is None
+                    and not any(t.exists() for _s, t in pairs)
+                    and not (keys & reserved)
+                ):
+                    break
+                target = dest / f"{src.stem}_{seq}{src.suffix}"
+                seq += 1
+            reserved.update({self._path_key(target), *(self._path_key(t) for _s, t in pairs)})
+            plan.append({
+                "id": int(row["id"]),
+                "src": src,
+                "dst": target,
+                "sidecars": sidecars,
+                "renamed": target.name != src.name,
+            })
+
+        moved = renamed = xmp_files = 0
+        errors: list[str] = []
+        total = max(1, len(plan))
+        for index, item in enumerate(plan, 1):
+            if cancel and cancel():
+                break
+            src, dst = item["src"], item["dst"]
+            try:
+                n_xmp = self._transfer_image_with_xmp(
+                    src, dst, move=True, sidecars=item["sidecars"]
+                )
+                try:
+                    self._update_path_to_root(item["id"], dst, root_path, root_id)
+                except Exception:
+                    # 数据库路径更新失败时把图片和 XMP 一起搬回原位。
+                    try:
+                        self._transfer_image_with_xmp(dst, src, move=True)
+                    except Exception:
+                        pass
+                    raise
+                moved += 1
+                xmp_files += n_xmp
+                renamed += 1 if item["renamed"] else 0
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{src.name}: {exc}")
+            if progress:
+                progress(f"移动图片 {index}/{len(plan)} 到 {dest.name}", index / total)
+
+        self.store.refresh_counts()
+        return {
+            "ok": True,
+            "moved": moved,
+            "renamed": renamed,
+            "xmp_files": xmp_files,
+            "skipped": skipped,
+            "errors": errors,
+            "dest": str(dest),
+            "root_id": root_id,
+            "root_added": added_root,
+        }
+
     def _update_path_to_root(self, file_id: int, new_path: Path, root_path: Path, root_id: int | None = None) -> None:
         rel = str(new_path.relative_to(root_path)).replace("\\", "/")
         if root_id is None:

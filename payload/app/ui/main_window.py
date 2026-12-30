@@ -1559,6 +1559,7 @@ class MainWindow(QMainWindow):
         a_import = menu.addAction("收录到图库")
         a_dup = menu.addAction("查重 / 保留选择")
         menu.addSeparator()
+        a_move = menu.addAction("移动图片到…")
         a_delete = menu.addAction("删除选中图片（移入回收站，可还原）")
         a_reveal = menu.addAction("在资源管理器中显示")
         a_copy = menu.addAction("复制文件路径")
@@ -1599,6 +1600,8 @@ class MainWindow(QMainWindow):
             self.import_to_library()
         elif action == a_dup:
             self.open_duplicates()
+        elif action == a_move:
+            self.move_selected_images_dialog()
         elif action == a_delete:
             self.delete_selected_images()
         elif action == a_reveal:
@@ -1612,6 +1615,80 @@ class MainWindow(QMainWindow):
             ids = self.selected_ids()
             rows = self.store.files_by_ids(ids)
             QApplication.clipboard().setText("\n".join(r["path"] for r in rows))
+
+    def move_selected_images_dialog(self) -> None:
+        """右键“移动图片到…”：选择目标目录并移动图片、XMP 与数据库索引。"""
+        ids = self.expand_ids(self.selected_ids())
+        if not ids:
+            QMessageBox.information(self, "移动图片", "请先选中要移动的图片。")
+            return
+        rows = [r for r in self.store.files_by_ids(ids)
+                if not r["missing"] and Path(r["path"]).exists()]
+        if not rows:
+            QMessageBox.information(self, "移动图片", "选中的图片文件已经不存在。")
+            return
+        initial = self._current_dir_abs()
+        if initial is None:
+            initial = Path(rows[0]["path"]).parent
+        chosen = QFileDialog.getExistingDirectory(
+            self, "移动图片到…", str(initial), QFileDialog.ShowDirsOnly
+        )
+        if not chosen:
+            return
+        dest = Path(chosen).resolve()
+        if not dest.is_dir():
+            QMessageBox.warning(self, "移动图片", f"目标文件夹不存在：\n{dest}")
+            return
+
+        known = False
+        for root in self.store.list_roots():
+            try:
+                if dest.is_relative_to(Path(root["path"]).resolve()):
+                    known = True
+                    break
+            except Exception:
+                pass
+        note = (
+            "· 目标目录不在当前扫描来源中，会自动登记为新的扫描来源\n"
+            if not known else ""
+        )
+        if QMessageBox.question(
+                self, "移动图片",
+                f"把 {len(rows)} 张图片及同名 XMP 移动到：\n{dest}\n\n"
+                "· 图片和 XMP 会一起移动\n"
+                "· 目标目录重名时，图片和 XMP 使用相同序号，例如 photo_2.jpg / photo_2.xmp\n"
+                "· 数据库路径会同步更新，不需要重新扫描\n"
+                + note
+                ) != QMessageBox.Yes:
+            return
+
+        def job(progress, cancel, item):
+            return self.library.move_images_to_destination(
+                ids, dest, progress=progress, cancel=cancel
+            )
+
+        def done(res):
+            self._dir_disk_cache = {}
+            self.refresh_roots()
+            self.refresh_files()
+            self.update_selection()
+            msg = (f"已移动 {res.get('moved', 0)} 张图片及 "
+                   f"{res.get('xmp_files', 0)} 个 XMP 到：\n{res.get('dest')}")
+            if res.get("renamed"):
+                msg += f"\n重名自动编号 {res['renamed']} 张"
+            if res.get("skipped"):
+                msg += f"\n跳过 {res['skipped']} 张（已在目标目录或文件不存在）"
+            if res.get("root_added"):
+                msg += "\n目标目录已自动加入扫描来源"
+            if res.get("errors"):
+                msg += "\n\n未移动：\n" + "\n".join(res["errors"][:8])
+            self.status_label.setText(msg.splitlines()[0])
+            if res.get("errors"):
+                QMessageBox.warning(self, "移动图片", msg)
+            else:
+                QMessageBox.information(self, "移动图片", msg)
+
+        self.run_task("移动图片", job, on_done=done)
 
     def delete_selected_images(self) -> None:
         """把右键选中的图片及同名 XMP 一起移入回收站，数据库只标记缺失。"""
