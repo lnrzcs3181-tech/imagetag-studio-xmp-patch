@@ -1535,6 +1535,41 @@ class MainWindow(QMainWindow):
         if row:
             self.open_preview(row["path"])
 
+    def refresh_all_from_context(self) -> None:
+        """右键刷新：扫描所有已登记目录并重新关联外部移动的图片。"""
+        if not self.store.list_roots():
+            QMessageBox.information(self, "刷新", "还没有登记任何库或扫描来源目录。")
+            return
+
+        def job(progress, cancel, item):
+            return self.library.refresh_all_roots(progress, cancel)
+
+        def done(res):
+            self._dir_disk_cache = {}
+            self.refresh_roots()
+            self.refresh_tags()
+            self.refresh_files()
+            self.update_pending_button()
+            self.update_selection()
+            msg = (
+                f"刷新完成：扫描 {res.get('roots', 0)} 个目录，"
+                f"图片 {res.get('images', 0)} 张\n"
+                f"新增 {res.get('added', 0)} ｜ 重新关联移动 {res.get('relinked', 0)} ｜ "
+                f"缺失 {res.get('missing', 0)}"
+            )
+            if res.get("relinked"):
+                msg += "\n已找到外部移动的文件，并恢复原数据库标签、分级和框选信息。"
+            if res.get("errors"):
+                msg += "\n\n问题：\n" + "\n".join(res["errors"][:8])
+            msg += "\n\n如果图片移动到了尚未登记的文件夹，请先把它添加为扫描来源再刷新。"
+            self.status_label.setText(msg.splitlines()[0])
+            if res.get("errors"):
+                QMessageBox.warning(self, "刷新", msg)
+            else:
+                QMessageBox.information(self, "刷新", msg)
+
+        self.run_task("刷新图库", job, on_done=done)
+
     def grid_menu(self, pos) -> None:
         # 右键未选中的图片时先把它设为当前选择，避免菜单操作到之前选中的其它图片。
         idx = self.grid.indexAt(pos)
@@ -1545,6 +1580,8 @@ class MainWindow(QMainWindow):
             self.update_selection()
         menu = QMenu(self)
         n = len(self.selected_ids())
+        a_refresh = menu.addAction("刷新（重新扫描已登记目录）")
+        menu.addSeparator()
         a_preview = menu.addAction("浏览模式（大图 + 标签 + 翻页）")
         a_write = menu.addAction("写回文件名")
         a_auto = menu.addAction("自动打标（WD14+CLIP）")
@@ -1564,7 +1601,9 @@ class MainWindow(QMainWindow):
         a_reveal = menu.addAction("在资源管理器中显示")
         a_copy = menu.addAction("复制文件路径")
         action = menu.exec(self.grid.mapToGlobal(pos))
-        if action == a_preview:
+        if action == a_refresh:
+            self.refresh_all_from_context()
+        elif action == a_preview:
             ids = self.selected_ids()
             if ids:
                 self.open_preview_by_id(ids[0])

@@ -518,6 +518,37 @@ class Store:
         ph = ",".join("?" * len(ids))
         self.execute(f"UPDATE files SET missing=0 WHERE id IN ({ph})", ids)
 
+    def relink_moved_file(self, old_id: int, new_id: int) -> bool:
+        """把外部移动产生的临时新记录合并回缺失的旧记录，保留旧 file_id 的标签。"""
+        old_id, new_id = int(old_id), int(new_id)
+        if old_id == new_id:
+            return False
+        old = self.one("SELECT * FROM files WHERE id=?", (old_id,))
+        new = self.one("SELECT * FROM files WHERE id=?", (new_id,))
+        if old is None or new is None or int(old["missing"] or 0) != 1 or int(new["missing"] or 0) != 0:
+            return False
+        c = self.conn()
+        try:
+            # 新路径从文件名解析出的标签也保留下来；同一 tag_id 以旧记录为准。
+            c.execute(
+                "INSERT OR IGNORE INTO file_tags(file_id,tag_id,source,score,status,updated_at) "
+                "SELECT ?,tag_id,source,score,status,updated_at FROM file_tags WHERE file_id=?",
+                (old_id, new_id),
+            )
+            c.execute("DELETE FROM files WHERE id=?", (new_id,))
+            c.execute(
+                "UPDATE files SET path=?,root_id=?,rel=?,name=?,ext=?,size=?,mtime=?,"
+                "series_id=?,page_no=?,kind=?,missing=0 WHERE id=?",
+                (new["path"], new["root_id"], new["rel"], new["name"], new["ext"],
+                 new["size"], new["mtime"], new["series_id"], new["page_no"],
+                 new["kind"], old_id),
+            )
+            c.commit()
+            return True
+        except Exception:
+            c.rollback()
+            raise
+
     # ---------------- 标签 ----------------
     def ensure_tag(self, name: str, category: str = "other", prompt: str | None = None, auto: int = 1) -> int:
         name = (name or "").strip()

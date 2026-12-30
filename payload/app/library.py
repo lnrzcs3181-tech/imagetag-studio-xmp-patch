@@ -208,6 +208,8 @@ class Library:
                 added += 1
             else:
                 fid = int(row["id"])
+                if row["missing"]:
+                    self.store.clear_missing([fid])
                 if row["size"] != st.st_size or abs(row["mtime"] or 0) != abs(st.st_mtime):
                     self.store.upsert_file(path=abs_p, size=st.st_size, mtime=st.st_mtime,
                                            name=p.name, rel=rel)
@@ -226,6 +228,126 @@ class Library:
         if progress:
             progress("扫描完成", 1.0)
         return {"images": len(files), "added": added, "seen": updated, "missing": gone}
+
+    def refresh_all_roots(self, progress: Callable[[str, float], None] | None = None,
+                          cancel: Callable[[], bool] | None = None) -> dict:
+        """右键刷新：重扫全部已登记目录，并重新关联外部移动/改名的文件。"""
+        roots = list(self.store.list_roots())
+        if not roots:
+            return {"roots": 0, "images": 0, "added": 0, "updated": 0,
+                    "missing": 0, "relinked": 0, "errors": []}
+
+        before = {
+            int(r["id"]): bool(r["missing"])
+            for r in self.store.query("SELECT id,missing FROM files")
+        }
+        total_roots = max(1, len(roots))
+        totals = {"images": 0, "added": 0, "seen": 0, "missing": 0}
+        errors: list[str] = []
+        scanned = 0
+        for idx, root in enumerate(roots):
+            if cancel and cancel():
+                break
+            root_id, root_path = int(root["id"]), Path(root["path"])
+            if not root_path.is_dir():
+                errors.append(f"{root_path}: 目录不存在")
+                continue
+            base_idx = idx
+
+            def sub(msg: str, frac: float, _idx=base_idx, _name=root_path.name):
+                if progress:
+                    progress(
+                        f"刷新 {_name}：{msg}",
+                        (_idx + max(0.0, min(1.0, float(frac)))) / total_roots,
+                    )
+
+            res = self.scan_root(root_id, root_path, sub, cancel)
+            scanned += 1
+            for key in totals:
+                totals[key] += int(res.get(key, 0))
+
+        after_rows = {
+            int(r["id"]): r
+            for r in self.store.query(
+                "SELECT id,missing,size,mtime,ext,name FROM files"
+            )
+        }
+        new_ids = [fid for fid in after_rows if fid not in before]
+        old_ids = []
+        for fid, was_missing in before.items():
+            row = after_rows.get(fid)
+            if not was_missing and row is not None and bool(row["missing"]):
+                old_ids.append(fid)
+
+        def match_key(row):
+            try:
+                return (
+                    int(row["size"]),
+                    int(round(float(row["mtime"]))),
+                    str(row["ext"] or "").lower(),
+                )
+            except Exception:
+                return None
+
+        def name_key(row):
+            key = match_key(row)
+            return (key, str(row["name"] or "").casefold()) if key else None
+
+        def unique_pairs(left_ids, right_ids, key_fn):
+            left: dict = {}
+            right: dict = {}
+            for fid in left_ids:
+                k = key_fn(after_rows[fid])
+                if k is not None:
+                    left.setdefault(k, []).append(fid)
+            for fid in right_ids:
+                k = key_fn(after_rows[fid])
+                if k is not None:
+                    right.setdefault(k, []).append(fid)
+            out = []
+            for k, olds in left.items():
+                news = right.get(k, [])
+                if len(olds) == 1 and len(news) == 1:
+                    out.append((olds[0], news[0]))
+            return out
+
+        pairs: list[tuple[int, int]] = []
+        used_old: set[int] = set()
+        used_new: set[int] = set()
+        for old_id, new_id in unique_pairs(old_ids, new_ids, name_key):
+            pairs.append((old_id, new_id))
+            used_old.add(old_id); used_new.add(new_id)
+        if not (cancel and cancel()):
+            for old_id, new_id in unique_pairs(
+                    [x for x in old_ids if x not in used_old],
+                    [x for x in new_ids if x not in used_new], match_key):
+                pairs.append((old_id, new_id))
+
+        relinked = 0
+        for old_id, new_id in pairs:
+            if cancel and cancel():
+                break
+            try:
+                if self.store.relink_moved_file(old_id, new_id):
+                    relinked += 1
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"重新关联 {after_rows[new_id]['name']} 失败：{exc}")
+
+        if relinked:
+            for s in self.store.query("SELECT id FROM series"):
+                self.store.update_series_stats(int(s["id"]))
+        self.store.refresh_counts()
+        if progress:
+            progress("刷新完成", 1.0)
+        return {
+            "roots": scanned,
+            "images": totals["images"],
+            "added": max(0, totals["added"] - relinked),
+            "updated": totals["seen"],
+            "missing": max(0, totals["missing"] - relinked),
+            "relinked": relinked,
+            "errors": errors,
+        }
 
     def scan_paths_into_library(self, paths: Sequence[str | Path]) -> list[int]:
         """把一批**已经在磁盘上的文件**扫进库（例如 AI 生图刚产出的图），返回 file id 列表。

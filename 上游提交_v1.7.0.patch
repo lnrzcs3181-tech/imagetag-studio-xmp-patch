@@ -365,7 +365,45 @@ diff --git a/app/store.py b/app/store.py
  
      # ---------------- 库根目录 ----------------
      def add_root(self, path: str | Path, label: str | None = None) -> int:
-@@ -770,13 +885,15 @@
+@@ -403,6 +518,37 @@
+         ph = ",".join("?" * len(ids))
+         self.execute(f"UPDATE files SET missing=0 WHERE id IN ({ph})", ids)
+ 
++    def relink_moved_file(self, old_id: int, new_id: int) -> bool:
++        """把外部移动产生的临时新记录合并回缺失的旧记录，保留旧 file_id 的标签。"""
++        old_id, new_id = int(old_id), int(new_id)
++        if old_id == new_id:
++            return False
++        old = self.one("SELECT * FROM files WHERE id=?", (old_id,))
++        new = self.one("SELECT * FROM files WHERE id=?", (new_id,))
++        if old is None or new is None or int(old["missing"] or 0) != 1 or int(new["missing"] or 0) != 0:
++            return False
++        c = self.conn()
++        try:
++            # 新路径从文件名解析出的标签也保留下来；同一 tag_id 以旧记录为准。
++            c.execute(
++                "INSERT OR IGNORE INTO file_tags(file_id,tag_id,source,score,status,updated_at) "
++                "SELECT ?,tag_id,source,score,status,updated_at FROM file_tags WHERE file_id=?",
++                (old_id, new_id),
++            )
++            c.execute("DELETE FROM files WHERE id=?", (new_id,))
++            c.execute(
++                "UPDATE files SET path=?,root_id=?,rel=?,name=?,ext=?,size=?,mtime=?,"
++                "series_id=?,page_no=?,kind=?,missing=0 WHERE id=?",
++                (new["path"], new["root_id"], new["rel"], new["name"], new["ext"],
++                 new["size"], new["mtime"], new["series_id"], new["page_no"],
++                 new["kind"], old_id),
++            )
++            c.commit()
++            return True
++        except Exception:
++            c.rollback()
++            raise
++
+     # ---------------- 标签 ----------------
+     def ensure_tag(self, name: str, category: str = "other", prompt: str | None = None, auto: int = 1) -> int:
+         name = (name or "").strip()
+@@ -770,13 +916,15 @@
          return rows + extra
  
      def save_tag(self, name: str, category: str = "other", prompt: str = "",
@@ -393,7 +431,143 @@ diff --git a/app/library.py b/app/library.py
  
  # 内置的“画风/真人”判断标签（用 CLIP 零样本，默认开启）
  BUILTIN_TAGS = [
-@@ -555,6 +556,45 @@
+@@ -207,6 +208,8 @@
+                 added += 1
+             else:
+                 fid = int(row["id"])
++                if row["missing"]:
++                    self.store.clear_missing([fid])
+                 if row["size"] != st.st_size or abs(row["mtime"] or 0) != abs(st.st_mtime):
+                     self.store.upsert_file(path=abs_p, size=st.st_size, mtime=st.st_mtime,
+                                            name=p.name, rel=rel)
+@@ -225,6 +228,126 @@
+         if progress:
+             progress("扫描完成", 1.0)
+         return {"images": len(files), "added": added, "seen": updated, "missing": gone}
++
++    def refresh_all_roots(self, progress: Callable[[str, float], None] | None = None,
++                          cancel: Callable[[], bool] | None = None) -> dict:
++        """右键刷新：重扫全部已登记目录，并重新关联外部移动/改名的文件。"""
++        roots = list(self.store.list_roots())
++        if not roots:
++            return {"roots": 0, "images": 0, "added": 0, "updated": 0,
++                    "missing": 0, "relinked": 0, "errors": []}
++
++        before = {
++            int(r["id"]): bool(r["missing"])
++            for r in self.store.query("SELECT id,missing FROM files")
++        }
++        total_roots = max(1, len(roots))
++        totals = {"images": 0, "added": 0, "seen": 0, "missing": 0}
++        errors: list[str] = []
++        scanned = 0
++        for idx, root in enumerate(roots):
++            if cancel and cancel():
++                break
++            root_id, root_path = int(root["id"]), Path(root["path"])
++            if not root_path.is_dir():
++                errors.append(f"{root_path}: 目录不存在")
++                continue
++            base_idx = idx
++
++            def sub(msg: str, frac: float, _idx=base_idx, _name=root_path.name):
++                if progress:
++                    progress(
++                        f"刷新 {_name}：{msg}",
++                        (_idx + max(0.0, min(1.0, float(frac)))) / total_roots,
++                    )
++
++            res = self.scan_root(root_id, root_path, sub, cancel)
++            scanned += 1
++            for key in totals:
++                totals[key] += int(res.get(key, 0))
++
++        after_rows = {
++            int(r["id"]): r
++            for r in self.store.query(
++                "SELECT id,missing,size,mtime,ext,name FROM files"
++            )
++        }
++        new_ids = [fid for fid in after_rows if fid not in before]
++        old_ids = []
++        for fid, was_missing in before.items():
++            row = after_rows.get(fid)
++            if not was_missing and row is not None and bool(row["missing"]):
++                old_ids.append(fid)
++
++        def match_key(row):
++            try:
++                return (
++                    int(row["size"]),
++                    int(round(float(row["mtime"]))),
++                    str(row["ext"] or "").lower(),
++                )
++            except Exception:
++                return None
++
++        def name_key(row):
++            key = match_key(row)
++            return (key, str(row["name"] or "").casefold()) if key else None
++
++        def unique_pairs(left_ids, right_ids, key_fn):
++            left: dict = {}
++            right: dict = {}
++            for fid in left_ids:
++                k = key_fn(after_rows[fid])
++                if k is not None:
++                    left.setdefault(k, []).append(fid)
++            for fid in right_ids:
++                k = key_fn(after_rows[fid])
++                if k is not None:
++                    right.setdefault(k, []).append(fid)
++            out = []
++            for k, olds in left.items():
++                news = right.get(k, [])
++                if len(olds) == 1 and len(news) == 1:
++                    out.append((olds[0], news[0]))
++            return out
++
++        pairs: list[tuple[int, int]] = []
++        used_old: set[int] = set()
++        used_new: set[int] = set()
++        for old_id, new_id in unique_pairs(old_ids, new_ids, name_key):
++            pairs.append((old_id, new_id))
++            used_old.add(old_id); used_new.add(new_id)
++        if not (cancel and cancel()):
++            for old_id, new_id in unique_pairs(
++                    [x for x in old_ids if x not in used_old],
++                    [x for x in new_ids if x not in used_new], match_key):
++                pairs.append((old_id, new_id))
++
++        relinked = 0
++        for old_id, new_id in pairs:
++            if cancel and cancel():
++                break
++            try:
++                if self.store.relink_moved_file(old_id, new_id):
++                    relinked += 1
++            except Exception as exc:  # noqa: BLE001
++                errors.append(f"重新关联 {after_rows[new_id]['name']} 失败：{exc}")
++
++        if relinked:
++            for s in self.store.query("SELECT id FROM series"):
++                self.store.update_series_stats(int(s["id"]))
++        self.store.refresh_counts()
++        if progress:
++            progress("刷新完成", 1.0)
++        return {
++            "roots": scanned,
++            "images": totals["images"],
++            "added": max(0, totals["added"] - relinked),
++            "updated": totals["seen"],
++            "missing": max(0, totals["missing"] - relinked),
++            "relinked": relinked,
++            "errors": errors,
++        }
+ 
+     def scan_paths_into_library(self, paths: Sequence[str | Path]) -> list[int]:
+         """把一批**已经在磁盘上的文件**扫进库（例如 AI 生图刚产出的图），返回 file id 列表。
+@@ -555,6 +678,45 @@
          self.store.refresh_counts()
          return n
  
@@ -439,7 +613,7 @@ diff --git a/app/library.py b/app/library.py
      def reject_all_pending(self, file_id: int) -> int:
          n = self.store.set_all_pending_status(file_id, "rejected")
          self.store.refresh_counts()
-@@ -1382,6 +1422,109 @@
+@@ -1382,6 +1544,109 @@
              labels = [rating] + [x for x in labels if x != rating]
          return labels[:max_tags]
  
@@ -549,7 +723,7 @@ diff --git a/app/library.py b/app/library.py
      def apply_disk_names(self, file_ids: Sequence[int],
                           progress: Callable[[str, float], None] | None = None) -> dict:
          """按当前标签重命名文件/系列文件夹（tag_storage=filename 时有效）。"""
-@@ -1399,6 +1542,7 @@
+@@ -1399,6 +1664,7 @@
              if r["series_id"]:
                  continue
              p = Path(r["path"])
@@ -557,7 +731,7 @@ diff --git a/app/library.py b/app/library.py
              tags = self.disk_tags_for_file(int(r["id"]))
              base, _ = naming.split_name(p.stem)
              if not tags and not self.settings.rename_keep_original:
-@@ -1409,12 +1553,32 @@
+@@ -1409,12 +1675,32 @@
                  stem = naming.build_name(base, tags, keep_base=self.settings.rename_keep_original)
              new_path = p.with_name(stem + p.suffix.lower())
              k = 2
@@ -592,7 +766,7 @@ diff --git a/app/library.py b/app/library.py
                      self._update_path(int(r["id"]), new_path)
                      renamed += 1
                  except OSError as e:
-@@ -1844,6 +2008,231 @@
+@@ -1844,6 +2130,231 @@
              except Exception:
                  continue
          return {"written": written, "empty": empty, "total": len(rows)}
@@ -824,7 +998,7 @@ diff --git a/app/library.py b/app/library.py
  
      def reorder_series(self, series_id: int, ordered_ids: Sequence[int],
                         digits: int | None = None, progress=None) -> dict:
-@@ -2671,7 +3060,7 @@
+@@ -2671,7 +3182,7 @@
          同盘移动 = rename，毫秒级；跨盘自动复制后删除。
          """
          rows = self.store.files_by_ids(file_ids)
@@ -833,7 +1007,7 @@ diff --git a/app/library.py b/app/library.py
          names_by_root: dict[int, list[int]] = {}
          total = max(1, len(rows))
          for i, r in enumerate(rows):
-@@ -2681,6 +3070,7 @@
+@@ -2681,6 +3192,7 @@
              if not src.exists():
                  errors.append(f"{src.name}: 文件不存在")
                  continue
@@ -841,7 +1015,7 @@ diff --git a/app/library.py b/app/library.py
              drive = src.drive or (src.anchor or "C:")
              root_id = self.ensure_library_dir(drive, create=True)
              if root_id is None:
-@@ -2710,14 +3100,19 @@
+@@ -2710,14 +3222,19 @@
              target_dir.mkdir(parents=True, exist_ok=True)
              target = target_dir / src.name
              k = 2
@@ -866,7 +1040,7 @@ diff --git a/app/library.py b/app/library.py
                  self._update_path_to_root(int(r["id"]), target, root_path, root_id)
                  moved += 1
                  roots_used.add(root_id)
-@@ -2734,7 +3129,112 @@
+@@ -2734,7 +3251,112 @@
          self.store.refresh_counts()
          dirs = [self.store.one("SELECT path FROM roots WHERE id=?", (i,))["path"] for i in sorted(roots_used)]
          return {"moved": moved, "renamed": renamed, "roots": sorted(roots_used),
@@ -1351,9 +1525,45 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
          # 连着的平板/手机立刻能看到这次改动
          self.lan_bump("tags_changed", file_ids=[int(f) for f in file_ids])
  
-@@ -1484,6 +1536,13 @@
+@@ -1483,9 +1535,53 @@
+         if row:
              self.open_preview(row["path"])
  
++    def refresh_all_from_context(self) -> None:
++        """右键刷新：扫描所有已登记目录并重新关联外部移动的图片。"""
++        if not self.store.list_roots():
++            QMessageBox.information(self, "刷新", "还没有登记任何库或扫描来源目录。")
++            return
++
++        def job(progress, cancel, item):
++            return self.library.refresh_all_roots(progress, cancel)
++
++        def done(res):
++            self._dir_disk_cache = {}
++            self.refresh_roots()
++            self.refresh_tags()
++            self.refresh_files()
++            self.update_pending_button()
++            self.update_selection()
++            msg = (
++                f"刷新完成：扫描 {res.get('roots', 0)} 个目录，"
++                f"图片 {res.get('images', 0)} 张\n"
++                f"新增 {res.get('added', 0)} ｜ 重新关联移动 {res.get('relinked', 0)} ｜ "
++                f"缺失 {res.get('missing', 0)}"
++            )
++            if res.get("relinked"):
++                msg += "\n已找到外部移动的文件，并恢复原数据库标签、分级和框选信息。"
++            if res.get("errors"):
++                msg += "\n\n问题：\n" + "\n".join(res["errors"][:8])
++            msg += "\n\n如果图片移动到了尚未登记的文件夹，请先把它添加为扫描来源再刷新。"
++            self.status_label.setText(msg.splitlines()[0])
++            if res.get("errors"):
++                QMessageBox.warning(self, "刷新", msg)
++            else:
++                QMessageBox.information(self, "刷新", msg)
++
++        self.run_task("刷新图库", job, on_done=done)
++
      def grid_menu(self, pos) -> None:
 +        # 右键未选中的图片时先把它设为当前选择，避免菜单操作到之前选中的其它图片。
 +        idx = self.grid.indexAt(pos)
@@ -1364,8 +1574,12 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
 +            self.update_selection()
          menu = QMenu(self)
          n = len(self.selected_ids())
++        a_refresh = menu.addAction("刷新（重新扫描已登记目录）")
++        menu.addSeparator()
          a_preview = menu.addAction("浏览模式（大图 + 标签 + 翻页）")
-@@ -1500,6 +1559,8 @@
+         a_write = menu.addAction("写回文件名")
+         a_auto = menu.addAction("自动打标（WD14+CLIP）")
+@@ -1500,10 +1596,14 @@
          a_import = menu.addAction("收录到图库")
          a_dup = menu.addAction("查重 / 保留选择")
          menu.addSeparator()
@@ -1374,7 +1588,14 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
          a_reveal = menu.addAction("在资源管理器中显示")
          a_copy = menu.addAction("复制文件路径")
          action = menu.exec(self.grid.mapToGlobal(pos))
-@@ -1539,6 +1600,10 @@
+-        if action == a_preview:
++        if action == a_refresh:
++            self.refresh_all_from_context()
++        elif action == a_preview:
+             ids = self.selected_ids()
+             if ids:
+                 self.open_preview_by_id(ids[0])
+@@ -1539,6 +1639,10 @@
              self.import_to_library()
          elif action == a_dup:
              self.open_duplicates()
@@ -1385,7 +1606,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
          elif action == a_reveal:
              ids = self.selected_ids()
              if ids:
-@@ -1550,6 +1615,148 @@
+@@ -1550,6 +1654,148 @@
              ids = self.selected_ids()
              rows = self.store.files_by_ids(ids)
              QApplication.clipboard().setText("\n".join(r["path"] for r in rows))
@@ -1534,7 +1755,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
  
      # ------------------------------------------------ 任务框架
      def run_task(self, name: str, fn, on_done=None, on_item=None) -> Task | None:
-@@ -1672,9 +1879,12 @@
+@@ -1672,9 +1918,12 @@
          conf = [t["name"] for t in self.store.tags_for_file(int(fid))]
          pend = [t["name"] for t in self.store.tags_for_file(int(fid), statuses=("pending",))]
          all_tags = conf + [f"?{n}" for n in pend]
@@ -1549,7 +1770,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
  
      # ------------------------------------------------ 任务（带断电续跑）
      JOB_NAMES = {"wd14": "WD14 打标", "autotag": "自动打标", "clip": "CLIP 打标",
-@@ -1754,6 +1964,62 @@
+@@ -1754,6 +2003,62 @@
          self.launch_job("rating", ids)
  
      # ------------------------------------------------ 审核 / 续跑
@@ -1612,7 +1833,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
      def open_review(self) -> None:
          if self.store.pending_summary()["pending_tags"] == 0:
              QMessageBox.information(self, "审核", "现在没有待审核的标签。\n（自动打标产生的新标签会先进入待审核队列）")
-@@ -2048,6 +2314,11 @@
+@@ -2048,6 +2353,11 @@
      @staticmethod
      def _recycle(target: Path) -> bool:
          """丢进回收站（不直接删）。"""
@@ -1624,7 +1845,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
          import ctypes
          from ctypes import wintypes
  
-@@ -2057,10 +2328,25 @@
+@@ -2057,10 +2367,25 @@
                          ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
                          ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
  
@@ -1652,7 +1873,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
  
      def _select_dir(self, target: Path) -> None:
          """在左树里选中某个绝对路径对应的节点。"""
-@@ -2555,6 +2841,85 @@
+@@ -2555,6 +2880,85 @@
              self.refresh_files()
  
          self.run_task("写回文件名", job, on_done=done)
@@ -1738,7 +1959,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
  
      # ------------------------------------------------ 对话框
      def open_tag_manager(self) -> None:
-@@ -2723,6 +3088,9 @@
+@@ -2723,6 +3127,9 @@
  
      # ------------------------------------------------ 关闭
      def closeEvent(self, event) -> None:
