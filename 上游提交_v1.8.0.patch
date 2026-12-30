@@ -1157,6 +1157,15 @@ diff --git a/app/library.py b/app/library.py
 diff --git a/app/ui/dialogs.py b/app/ui/dialogs.py
 --- a/app/ui/dialogs.py
 +++ b/app/ui/dialogs.py
+@@ -5,7 +5,7 @@
+ from pathlib import Path
+ 
+ from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
++from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+ from PySide6.QtWidgets import (
+     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+     QButtonGroup, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
 @@ -266,14 +266,29 @@
      """新建/编辑单个标签：名称 + 类型 + CLIP 提示词。"""
  
@@ -1217,6 +1226,96 @@ diff --git a/app/ui/dialogs.py b/app/ui/dialogs.py
  
  
  class TagManagerDialog(QDialog):
+@@ -1725,7 +1749,8 @@
+ 
+     tagsChanged = Signal(int)
+ 
+-    def __init__(self, store, path: str, parent=None, models_dir=None, browse_ids=None):
++    def __init__(self, store, path: str, parent=None, models_dir=None, browse_ids=None,
++                 fullscreen: bool = False):
+         super().__init__(parent)
+         self.store = store
+         # 浏览模式：带着"当前这批图"的 id 列表进来，就能 ↑/↓ 翻页
+@@ -1844,6 +1869,16 @@
+         self._sync_nav()
+         self.load()
+         fit_dialog(self, 1180, 780)
++        # 浏览模式由左键单击打开时铺满屏幕；普通双击预览保持窗口模式。
++        if fullscreen:
++            self.setWindowState(self.windowState() | Qt.WindowFullScreen)
++        # 左右键用窗口级快捷键，焦点在标签列表、输入框或滚动画布时也能翻页。
++        self._shortcut_prev = QShortcut(QKeySequence("Left"), self)
++        self._shortcut_prev.setContext(Qt.WindowShortcut)
++        self._shortcut_prev.activated.connect(lambda: self.goto(self._idx - 1))
++        self._shortcut_next = QShortcut(QKeySequence("Right"), self)
++        self._shortcut_next.setContext(Qt.WindowShortcut)
++        self._shortcut_next.activated.connect(lambda: self.goto(self._idx + 1))
+ 
+     # ---- 浏览模式：翻页 ----
+     def _sync_nav(self) -> None:
+@@ -1896,19 +1931,38 @@
+         self.reload_regions()
+         self.reload_tag_combo()
+ 
++    def _tag_display(self, name: str, zh: str = "") -> str:
++        """预览右侧统一显示“中文名（英文规范名）”。"""
++        from .. import tag_i18n
++
++        raw = (name or "").strip()
++        if not raw:
++            return ""
++        hint = (zh or "").strip()
++        if not hint and getattr(self, "store", None) is not None:
++            row = self.store.one("SELECT zh FROM tags WHERE name=?", (raw,))
++            hint = ((row["zh"] if row else "") or "").strip()
++        shown = tag_i18n.label(raw, hint)
++        if not shown or shown.casefold() == raw.casefold():
++            return raw
++        return f"{shown}  ({raw})"
++
+     def reload_tag_combo(self) -> None:
+         self.tag_combo.clear()
+         for t in self.store.list_tags():
+-            self.tag_combo.addItem(f"{t['name']}  ({TAG_CATEGORIES.get(t['category'], t['category'])})", t["name"])
++            shown = self._tag_display(str(t["name"]), str(t["zh"] or ""))
++            category = TAG_CATEGORIES.get(t["category"], t["category"])
++            self.tag_combo.addItem(f"{shown}  ·  {category}", t["name"])
+ 
+     def reload_tags(self) -> None:
+         self.tag_list.clear()
+         if self.file_id is None:
+             return
+         for t in self.store.tags_for_file(self.file_id):
++            shown = self._tag_display(str(t["name"]), str(t["zh"] or ""))
+             src = SOURCE_LABELS.get(t["source"], t["source"])
+             score = f"{t['score']:.2f}" if t["source"] != "manual" else ""
+-            it = QListWidgetItem(f"{t['name']}   [{src}{(' ' + score) if score else ''}]")
++            it = QListWidgetItem(f"{shown}   [{src}{(' ' + score) if score else ''}]")
+             it.setData(Qt.UserRole, t["name"])
+             self.tag_list.addItem(it)
+ 
+@@ -1920,7 +1974,7 @@
+         for r in self.store.regions_for_file(self.file_id):
+             rect = (r["x"], r["y"], r["w"], r["h"])
+             self.canvas.regions.append((r["tag_name"] or "", *rect))
+-            it = QListWidgetItem(f"{r['tag_name']}")
++            it = QListWidgetItem(self._tag_display(str(r["tag_name"] or "")))
+             it.setData(Qt.UserRole, int(r["id"]))
+             self.region_list.addItem(it)
+         self.canvas.update()
+@@ -1950,7 +2004,11 @@
+         self.tagsChanged.emit(self.file_id)
+ 
+     def quick_add_tag(self) -> None:
+-        dlg = TagEditDialog(self, self.tag_combo.currentText().split("  (")[0])
++        name = self.tag_combo.currentData()
++        if not name:
++            from .. import tag_i18n
++            name = tag_i18n.parse_input(self.tag_combo.currentText(), self.store)
++        dlg = TagEditDialog(self, str(name or ""))
+         if dlg.exec() == QDialog.Accepted:
+             v = dlg.values()
+             if v["name"]:
 diff --git a/app/ui/grid.py b/app/ui/grid.py
 --- a/app/ui/grid.py
 +++ b/app/ui/grid.py
@@ -1525,7 +1624,19 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
          # 连着的平板/手机立刻能看到这次改动
          self.lan_bump("tags_changed", file_ids=[int(f) for f in file_ids])
  
-@@ -1483,9 +1535,53 @@
+@@ -1291,7 +1343,10 @@
+         row = self.store.one("SELECT path FROM files WHERE id=?", (int(fid),))
+         if row is None:
+             return
+-        dlg = PreviewDialog(self.store, row["path"], self, browse_ids=self.current_file_ids())
++        dlg = PreviewDialog(
++            self.store, row["path"], self,
++            browse_ids=self.current_file_ids(), fullscreen=True,
++        )
+         dlg.tagsChanged.connect(lambda f: self.on_tags_changed([f]))
+         dlg.exec()
+         self.refresh_files()
+@@ -1483,9 +1538,53 @@
          if row:
              self.open_preview(row["path"])
  
@@ -1579,7 +1690,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
          a_preview = menu.addAction("浏览模式（大图 + 标签 + 翻页）")
          a_write = menu.addAction("写回文件名")
          a_auto = menu.addAction("自动打标（WD14+CLIP）")
-@@ -1500,10 +1596,14 @@
+@@ -1500,10 +1599,14 @@
          a_import = menu.addAction("收录到图库")
          a_dup = menu.addAction("查重 / 保留选择")
          menu.addSeparator()
@@ -1595,7 +1706,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
              ids = self.selected_ids()
              if ids:
                  self.open_preview_by_id(ids[0])
-@@ -1539,6 +1639,10 @@
+@@ -1539,6 +1642,10 @@
              self.import_to_library()
          elif action == a_dup:
              self.open_duplicates()
@@ -1606,7 +1717,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
          elif action == a_reveal:
              ids = self.selected_ids()
              if ids:
-@@ -1550,6 +1654,148 @@
+@@ -1550,6 +1657,148 @@
              ids = self.selected_ids()
              rows = self.store.files_by_ids(ids)
              QApplication.clipboard().setText("\n".join(r["path"] for r in rows))
@@ -1755,7 +1866,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
  
      # ------------------------------------------------ 任务框架
      def run_task(self, name: str, fn, on_done=None, on_item=None) -> Task | None:
-@@ -1672,9 +1918,12 @@
+@@ -1672,9 +1921,12 @@
          conf = [t["name"] for t in self.store.tags_for_file(int(fid))]
          pend = [t["name"] for t in self.store.tags_for_file(int(fid), statuses=("pending",))]
          all_tags = conf + [f"?{n}" for n in pend]
@@ -1770,7 +1881,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
  
      # ------------------------------------------------ 任务（带断电续跑）
      JOB_NAMES = {"wd14": "WD14 打标", "autotag": "自动打标", "clip": "CLIP 打标",
-@@ -1754,6 +2003,62 @@
+@@ -1754,6 +2006,62 @@
          self.launch_job("rating", ids)
  
      # ------------------------------------------------ 审核 / 续跑
@@ -1833,7 +1944,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
      def open_review(self) -> None:
          if self.store.pending_summary()["pending_tags"] == 0:
              QMessageBox.information(self, "审核", "现在没有待审核的标签。\n（自动打标产生的新标签会先进入待审核队列）")
-@@ -2048,6 +2353,11 @@
+@@ -2048,6 +2356,11 @@
      @staticmethod
      def _recycle(target: Path) -> bool:
          """丢进回收站（不直接删）。"""
@@ -1845,7 +1956,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
          import ctypes
          from ctypes import wintypes
  
-@@ -2057,10 +2367,25 @@
+@@ -2057,10 +2370,25 @@
                          ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
                          ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
  
@@ -1873,7 +1984,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
  
      def _select_dir(self, target: Path) -> None:
          """在左树里选中某个绝对路径对应的节点。"""
-@@ -2555,6 +2880,85 @@
+@@ -2555,6 +2883,85 @@
              self.refresh_files()
  
          self.run_task("写回文件名", job, on_done=done)
@@ -1959,7 +2070,7 @@ diff --git a/app/ui/main_window.py b/app/ui/main_window.py
  
      # ------------------------------------------------ 对话框
      def open_tag_manager(self) -> None:
-@@ -2723,6 +3127,9 @@
+@@ -2723,6 +3130,9 @@
  
      # ------------------------------------------------ 关闭
      def closeEvent(self, event) -> None:

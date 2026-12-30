@@ -2,7 +2,7 @@
 
 这是为 [HooooolyShift/imagetag-studio](https://github.com/HooooolyShift/imagetag-studio) 维护的社区补丁仓库。
 
-当前补丁：**v1.7.0**  
+当前补丁：**v1.8.0**  
 目标应用：**图片标签工坊 v1.5.2**  
 补丁分支：`feature/xmp-sync-review-ui`
 
@@ -43,6 +43,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\install_patch.ps1" -T
 - 右键图片删除，图片与 XMP 成组移入回收站。
 - 右键“移动图片到…”，图片、XMP、数据库路径和重名编号一起迁移。
 - 右键刷新重新扫描已登记目录，并对外部移动图片重新关联原数据库记录。
+- 左键浏览预览全屏，修复方向键翻页，并在预览右侧显示中英文标签。
 - 右侧标签显示中英文，支持中文名编辑和中文搜索。
 
 详细说明见 [`提交说明.md`](提交说明.md)。
@@ -52,7 +53,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\install_patch.ps1" -T
 仓库内提供只包含 7 个功能源码文件的干净补丁：
 
 ```text
-上游提交_v1.7.0.patch
+上游提交_v1.8.0.patch
 ```
 
 建议上游分支：
@@ -81,7 +82,7 @@ tools/tagfiltercheck.py
 | `payload/` | 补丁源码与可执行文件 |
 | `安装说明.md` | 完整功能与安装说明 |
 | `提交说明.md` | 上游提交、PR 标题、功能清单与验证结果 |
-| `上游提交_v1.7.0.patch` | 仅包含功能源码的 Git 补丁 |
+| `上游提交_v1.8.0.patch` | 仅包含功能源码的 Git 补丁 |
 | `VERSION.txt` | 补丁和目标版本信息 |
 
 ## 说明

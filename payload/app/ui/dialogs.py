@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QButtonGroup, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
@@ -1749,7 +1749,8 @@ class PreviewDialog(QDialog):
 
     tagsChanged = Signal(int)
 
-    def __init__(self, store, path: str, parent=None, models_dir=None, browse_ids=None):
+    def __init__(self, store, path: str, parent=None, models_dir=None, browse_ids=None,
+                 fullscreen: bool = False):
         super().__init__(parent)
         self.store = store
         # 浏览模式：带着"当前这批图"的 id 列表进来，就能 ↑/↓ 翻页
@@ -1868,6 +1869,16 @@ class PreviewDialog(QDialog):
         self._sync_nav()
         self.load()
         fit_dialog(self, 1180, 780)
+        # 浏览模式由左键单击打开时铺满屏幕；普通双击预览保持窗口模式。
+        if fullscreen:
+            self.setWindowState(self.windowState() | Qt.WindowFullScreen)
+        # 左右键用窗口级快捷键，焦点在标签列表、输入框或滚动画布时也能翻页。
+        self._shortcut_prev = QShortcut(QKeySequence("Left"), self)
+        self._shortcut_prev.setContext(Qt.WindowShortcut)
+        self._shortcut_prev.activated.connect(lambda: self.goto(self._idx - 1))
+        self._shortcut_next = QShortcut(QKeySequence("Right"), self)
+        self._shortcut_next.setContext(Qt.WindowShortcut)
+        self._shortcut_next.activated.connect(lambda: self.goto(self._idx + 1))
 
     # ---- 浏览模式：翻页 ----
     def _sync_nav(self) -> None:
@@ -1920,19 +1931,38 @@ class PreviewDialog(QDialog):
         self.reload_regions()
         self.reload_tag_combo()
 
+    def _tag_display(self, name: str, zh: str = "") -> str:
+        """预览右侧统一显示“中文名（英文规范名）”。"""
+        from .. import tag_i18n
+
+        raw = (name or "").strip()
+        if not raw:
+            return ""
+        hint = (zh or "").strip()
+        if not hint and getattr(self, "store", None) is not None:
+            row = self.store.one("SELECT zh FROM tags WHERE name=?", (raw,))
+            hint = ((row["zh"] if row else "") or "").strip()
+        shown = tag_i18n.label(raw, hint)
+        if not shown or shown.casefold() == raw.casefold():
+            return raw
+        return f"{shown}  ({raw})"
+
     def reload_tag_combo(self) -> None:
         self.tag_combo.clear()
         for t in self.store.list_tags():
-            self.tag_combo.addItem(f"{t['name']}  ({TAG_CATEGORIES.get(t['category'], t['category'])})", t["name"])
+            shown = self._tag_display(str(t["name"]), str(t["zh"] or ""))
+            category = TAG_CATEGORIES.get(t["category"], t["category"])
+            self.tag_combo.addItem(f"{shown}  ·  {category}", t["name"])
 
     def reload_tags(self) -> None:
         self.tag_list.clear()
         if self.file_id is None:
             return
         for t in self.store.tags_for_file(self.file_id):
+            shown = self._tag_display(str(t["name"]), str(t["zh"] or ""))
             src = SOURCE_LABELS.get(t["source"], t["source"])
             score = f"{t['score']:.2f}" if t["source"] != "manual" else ""
-            it = QListWidgetItem(f"{t['name']}   [{src}{(' ' + score) if score else ''}]")
+            it = QListWidgetItem(f"{shown}   [{src}{(' ' + score) if score else ''}]")
             it.setData(Qt.UserRole, t["name"])
             self.tag_list.addItem(it)
 
@@ -1944,7 +1974,7 @@ class PreviewDialog(QDialog):
         for r in self.store.regions_for_file(self.file_id):
             rect = (r["x"], r["y"], r["w"], r["h"])
             self.canvas.regions.append((r["tag_name"] or "", *rect))
-            it = QListWidgetItem(f"{r['tag_name']}")
+            it = QListWidgetItem(self._tag_display(str(r["tag_name"] or "")))
             it.setData(Qt.UserRole, int(r["id"]))
             self.region_list.addItem(it)
         self.canvas.update()
@@ -1974,7 +2004,11 @@ class PreviewDialog(QDialog):
         self.tagsChanged.emit(self.file_id)
 
     def quick_add_tag(self) -> None:
-        dlg = TagEditDialog(self, self.tag_combo.currentText().split("  (")[0])
+        name = self.tag_combo.currentData()
+        if not name:
+            from .. import tag_i18n
+            name = tag_i18n.parse_input(self.tag_combo.currentText(), self.store)
+        dlg = TagEditDialog(self, str(name or ""))
         if dlg.exec() == QDialog.Accepted:
             v = dlg.values()
             if v["name"]:

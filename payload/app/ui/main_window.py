@@ -1343,7 +1343,10 @@ class MainWindow(QMainWindow):
         row = self.store.one("SELECT path FROM files WHERE id=?", (int(fid),))
         if row is None:
             return
-        dlg = PreviewDialog(self.store, row["path"], self, browse_ids=self.current_file_ids())
+        dlg = PreviewDialog(
+            self.store, row["path"], self,
+            browse_ids=self.current_file_ids(), fullscreen=True,
+        )
         dlg.tagsChanged.connect(lambda f: self.on_tags_changed([f]))
         dlg.exec()
         self.refresh_files()

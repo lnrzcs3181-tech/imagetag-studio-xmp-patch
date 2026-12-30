@@ -1,7 +1,7 @@
 XMP Patch
 =========
 
-Patch version: 1.7.0
+Patch version: 1.8.0
 Base application: ImageTag Studio 1.5.2
 Release date: 2026-12-31
 
