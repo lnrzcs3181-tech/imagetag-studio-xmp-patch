@@ -1,0 +1,15 @@
+XMP Patch
+=========
+
+Patch version: 1.5.0
+Base application: ImageTag Studio 1.5.2
+Release date: 2026-12-31
+
+Payload:
+  app\xmp_metadata.py
+  app\store.py
+  app\library.py
+  app\ui\dialogs.py
+  app\ui\grid.py
+  app\ui\main_window.py
+  app\ui\review.py

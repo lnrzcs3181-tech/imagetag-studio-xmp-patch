@@ -1,0 +1,1580 @@
+diff --git a/app/xmp_metadata.py b/app/xmp_metadata.py
+new file mode 100644
+--- /dev/null
++++ b/app/xmp_metadata.py
+@@ -0,0 +1,207 @@
++"""新建或更新图片的外部 XMP 侧车文件。
++
++这里只维护本程序导出的标签：
++
++- 标准关键词写入 ``dc:subject``，供 XnView 等软件读取；
++- 本程序上次写入的标签另存到私有 XMP 属性，更新时可只撤销上次导出的部分，
++  保留用户或其它软件原本已有的关键词和其它 XMP 字段；
++- 写文件使用同目录临时文件 + 原子替换，解析失败时绝不覆盖原文件。
++"""
++from __future__ import annotations
++
++import os
++import tempfile
++import xml.etree.ElementTree as ET
++from collections import Counter
++from pathlib import Path
++from typing import Iterable
++
++
++XMP_NS = "adobe:ns:meta/"
++RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
++DC_NS = "http://purl.org/dc/elements/1.1/"
++IMTS_NS = "https://github.com/HooooolyShift/imagetag-studio/ns/1.0/"
++
++ET.register_namespace("x", XMP_NS)
++ET.register_namespace("rdf", RDF_NS)
++ET.register_namespace("dc", DC_NS)
++ET.register_namespace("imts", IMTS_NS)
++
++_XML_DECLARATION = b'<?xml version="1.0" encoding="utf-8"?>\n'
++_PACKET_BEGIN = (
++    b'<?xpacket begin="\xef\xbb\xbf" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
++)
++_PACKET_END = b'\n<?xpacket end="w"?>\n'
++
++
++class XMPError(ValueError):
++    """现有 XMP 无法安全解析或更新。"""
++
++
++def _q(namespace: str, name: str) -> str:
++    return f"{{{namespace}}}{name}"
++
++
++def xmp_path_for_image(image_path: Path | str) -> Path:
++    """返回标准 XMP sidecar 路径，例如 ``001.jpg -> 001.xmp``。"""
++    return Path(image_path).with_suffix(".xmp")
++
++
++def _clean_tags(tags: Iterable[str]) -> list[str]:
++    out: list[str] = []
++    seen: set[str] = set()
++    for raw in tags or ():
++        # XMP/XML 1.0 不接受这些控制字符；标签里的换行统一成空格。
++        text = " ".join(str(raw).replace("\x00", "").split())
++        text = "".join(
++            ch for ch in text
++            if ch in "\t\n\r" or ord(ch) >= 0x20
++        ).strip()
++        if text and text not in seen:
++            seen.add(text)
++            out.append(text)
++    return out
++
++
++def _new_root() -> ET.Element:
++    from .config import VERSION
++
++    root = ET.Element(_q(XMP_NS, "xmpmeta"))
++    root.set(_q(XMP_NS, "xmptk"), f"ImageTag Studio {VERSION}")
++    return root
++
++
++def _find_rdf(root: ET.Element) -> ET.Element:
++    rdf = root if root.tag == _q(RDF_NS, "RDF") else root.find(f".//{_q(RDF_NS, 'RDF')}")
++    if rdf is None:
++        raise XMPError("现有 .xmp 中没有 rdf:RDF")
++    return rdf
++
++
++def _description(rdf: ET.Element) -> ET.Element:
++    for child in rdf:
++        if child.tag == _q(RDF_NS, "Description"):
++            return child
++    desc = ET.Element(_q(RDF_NS, "Description"))
++    desc.set(_q(RDF_NS, "about"), "")
++    rdf.insert(0, desc)
++    return desc
++
++
++def _bag_values(parent: ET.Element, prop_ns: str, prop_name: str) -> list[str]:
++    """读取属性元素（及其 rdf:Bag）中的文本。"""
++    out: list[str] = []
++    for prop in parent.findall(_q(prop_ns, prop_name)):
++        for li in prop.findall(f".//{_q(RDF_NS, 'li')}"):
++            text = "".join(li.itertext()).strip()
++            if text:
++                out.append(text)
++    return out
++
++
++def _all_values(root: ET.Element, rdf: ET.Element, prop_ns: str, prop_name: str) -> list[str]:
++    # 主要格式：rdf:Description 下的属性元素。也兼容属性元素直接挂在 rdf:RDF 下。
++    out = _bag_values(rdf, prop_ns, prop_name)
++    for desc in rdf.findall(_q(RDF_NS, "Description")):
++        out.extend(_bag_values(desc, prop_ns, prop_name))
++    return out
++
++
++def _remove_property(rdf: ET.Element, prop_ns: str, prop_name: str) -> None:
++    tag = _q(prop_ns, prop_name)
++    for parent in [rdf, *rdf.findall(_q(RDF_NS, "Description"))]:
++        for child in list(parent):
++            if child.tag == tag:
++                parent.remove(child)
++        # 极少数 XMP 会把简单值写成属性，也一并移走。
++        if tag in parent.attrib:
++            del parent.attrib[tag]
++
++
++def _append_bag(parent: ET.Element, namespace: str, name: str, values: list[str]) -> None:
++    prop = ET.SubElement(parent, _q(namespace, name))
++    bag = ET.SubElement(prop, _q(RDF_NS, "Bag"))
++    for value in values:
++        li = ET.SubElement(bag, _q(RDF_NS, "li"))
++        li.text = value
++
++
++def render_xmp(tags: Iterable[str], existing: bytes | None = None) -> bytes:
++    """把标签序列化成完整 XMP 包；``existing`` 非空时在其上合并更新。"""
++    wanted = _clean_tags(tags)
++
++    if existing and existing.strip():
++        try:
++            root = ET.fromstring(existing)
++        except ET.ParseError as e:
++            raise XMPError(f"XML 解析失败：{e}") from e
++        rdf = _find_rdf(root)
++    else:
++        root = _new_root()
++        rdf = ET.SubElement(root, _q(RDF_NS, "RDF"))
++
++    current_keywords = _all_values(root, rdf, DC_NS, "subject")
++    previous_managed = _all_values(root, rdf, IMTS_NS, "ManagedKeywords")
++
++    # 先移除上一次由本程序写入的关键词，再保留外部软件原有的关键词。
++    remove = Counter(previous_managed)
++    external: list[str] = []
++    for value in current_keywords:
++        if remove[value]:
++            remove[value] -= 1
++        else:
++            external.append(value)
++
++    merged: list[str] = []
++    seen: set[str] = set()
++    for value in [*external, *wanted]:
++        if value not in seen:
++            seen.add(value)
++            merged.append(value)
++
++    _remove_property(rdf, DC_NS, "subject")
++    _remove_property(rdf, IMTS_NS, "ManagedKeywords")
++    desc = _description(rdf)
++    _append_bag(desc, DC_NS, "subject", merged)
++    _append_bag(desc, IMTS_NS, "ManagedKeywords", wanted)
++
++    ET.indent(root, space="  ")
++    body = ET.tostring(root, encoding="utf-8", xml_declaration=False)
++    return _XML_DECLARATION + _PACKET_BEGIN + body + _PACKET_END
++
++
++def _atomic_write(path: Path, data: bytes) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    fd, tmp_name = tempfile.mkstemp(
++        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
++    )
++    try:
++        with os.fdopen(fd, "wb") as f:
++            f.write(data)
++            f.flush()
++            os.fsync(f.fileno())
++        os.replace(tmp_name, path)
++    except Exception:
++        try:
++            os.unlink(tmp_name)
++        except OSError:
++            pass
++        raise
++
++
++def update_xmp_sidecar(
++    image_path: Path | str,
++    tags: Iterable[str],
++    seed_xmp: bytes | None = None,
++) -> Path:
++    """新建或更新图片的同名 ``.xmp``，返回目标路径。
++
++    ``seed_xmp`` 用于拆分重名图片共用的一份旧 XMP：目标尚不存在时，以这份原始
++    XMP 为底稿合并当前标签，保留原有关键词和其它字段。
++    """
++    src = Path(image_path)
++    target = xmp_path_for_image(src)
++    existing = target.read_bytes() if target.exists() else seed_xmp
++    payload = render_xmp(tags, existing)
++    _atomic_write(target, payload)
++    return target
+diff --git a/app/store.py b/app/store.py
+--- a/app/store.py
++++ b/app/store.py
+@@ -87,6 +87,10 @@
+     manual INTEGER DEFAULT 0,
+     reviewed INTEGER DEFAULT 0,
+     missing INTEGER DEFAULT 0,
++    xmp_dirty INTEGER NOT NULL DEFAULT 1,
++    xmp_auto INTEGER NOT NULL DEFAULT 0,
++    xmp_rev INTEGER NOT NULL DEFAULT 0,
++    xmp_synced_at REAL,
+     added_at REAL,
+     scanned_at REAL
+ );
+@@ -212,6 +216,59 @@
+ CREATE INDEX IF NOT EXISTS idx_files_id_missing ON files(id, missing);
+ """
+ 
++XMP_TRIGGERS = """
++-- 只有“已生效标签”真正变化时才把文件放进自动同步队列。
++CREATE TRIGGER IF NOT EXISTS trg_xmp_ft_insert
++AFTER INSERT ON file_tags
++WHEN NEW.status='confirmed'
++BEGIN
++    UPDATE files SET xmp_dirty=1, xmp_auto=1, xmp_rev=xmp_rev+1,
++                      xmp_synced_at=NULL
++    WHERE id=NEW.file_id;
++END;
++
++CREATE TRIGGER IF NOT EXISTS trg_xmp_ft_update
++AFTER UPDATE OF status, tag_id, file_id ON file_tags
++WHEN OLD.status='confirmed' OR NEW.status='confirmed'
++BEGIN
++    UPDATE files SET xmp_dirty=1, xmp_auto=1, xmp_rev=xmp_rev+1,
++                      xmp_synced_at=NULL
++    WHERE id IN (OLD.file_id, NEW.file_id);
++END;
++
++CREATE TRIGGER IF NOT EXISTS trg_xmp_ft_delete
++AFTER DELETE ON file_tags
++WHEN OLD.status='confirmed'
++BEGIN
++    UPDATE files SET xmp_dirty=1, xmp_auto=1, xmp_rev=xmp_rev+1,
++                      xmp_synced_at=NULL
++    WHERE id=OLD.file_id;
++END;
++
++-- 标签显示名、规范名或类型改变也会改变写入 XMP 的关键词列表。
++CREATE TRIGGER IF NOT EXISTS trg_xmp_tag_update
++AFTER UPDATE OF name, zh, category ON tags
++WHEN OLD.name IS NOT NEW.name OR OLD.zh IS NOT NEW.zh
++     OR OLD.category IS NOT NEW.category
++BEGIN
++    UPDATE files SET xmp_dirty=1, xmp_auto=1, xmp_rev=xmp_rev+1,
++                      xmp_synced_at=NULL
++    WHERE id IN (
++        SELECT file_id FROM file_tags
++        WHERE tag_id=NEW.id AND status='confirmed'
++    );
++END;
++
++CREATE TRIGGER IF NOT EXISTS trg_xmp_rating_update
++AFTER UPDATE OF rating ON files
++WHEN OLD.rating IS NOT NEW.rating
++BEGIN
++    UPDATE files SET xmp_dirty=1, xmp_auto=1, xmp_rev=xmp_rev+1,
++                      xmp_synced_at=NULL
++    WHERE id=NEW.id;
++END;
++"""
++
+ 
+ class Store:
+     """线程安全的轻量封装：每线程一个连接。"""
+@@ -223,6 +280,7 @@
+         with self.conn() as c:
+             c.executescript(SCHEMA)
+             self._migrate(c)
++            c.executescript(XMP_TRIGGERS)
+             c.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema','1')")
+         self.ensure_default_categories()
+         self.sync_categories_from_tags()
+@@ -235,7 +293,11 @@
+             "files": [("rating", "TEXT"), ("auto_json", "TEXT"), ("phash2", "TEXT"),
+                       ("rating_scores", "TEXT"),
+                       ("region_done", "INTEGER DEFAULT 0"), ("reviewed", "INTEGER DEFAULT 0"),
+-                      ("phash", "TEXT"), ("ahash", "TEXT"), ("dup_checked", "INTEGER DEFAULT 0")],
++                      ("phash", "TEXT"), ("ahash", "TEXT"), ("dup_checked", "INTEGER DEFAULT 0"),
++                      ("xmp_dirty", "INTEGER NOT NULL DEFAULT 1"),
++                      ("xmp_auto", "INTEGER NOT NULL DEFAULT 0"),
++                      ("xmp_rev", "INTEGER NOT NULL DEFAULT 0"),
++                      ("xmp_synced_at", "REAL")],
+             "tags": [("requires", "TEXT"), ("zh", "TEXT")],
+             "file_tags": [("status", "TEXT NOT NULL DEFAULT 'confirmed'")],
+             "roots": [("is_library", "INTEGER NOT NULL DEFAULT 0"), ("drive", "TEXT")],
+@@ -285,6 +347,59 @@
+ 
+     def one(self, sql: str, args: Sequence[Any] = ()) -> sqlite3.Row | None:
+         return self.conn().execute(sql, args).fetchone()
++
++    # ---------------- XMP 自动同步状态 ----------------
++    def xmp_auto_batch(self, limit: int = 120) -> dict[int, int]:
++        """返回等待自动写入 XMP 的文件及其标签修订号。"""
++        rows = self.query(
++            "SELECT id,xmp_rev FROM files "
++            "WHERE missing=0 AND xmp_auto=1 ORDER BY id LIMIT ?",
++            (int(limit),),
++        )
++        return {int(r["id"]): int(r["xmp_rev"] or 0) for r in rows}
++
++    def xmp_revisions(self, file_ids: Sequence[int]) -> dict[int, int]:
++        ids = [int(x) for x in file_ids]
++        if not ids:
++            return {}
++        ph = ",".join("?" * len(ids))
++        rows = self.query(f"SELECT id,xmp_rev FROM files WHERE id IN ({ph})", ids)
++        return {int(r["id"]): int(r["xmp_rev"] or 0) for r in rows}
++
++    def set_xmp_sync_state(self, file_id: int, synced: bool,
++                           expected_rev: int | None = None) -> bool:
++        """写入结果落库；传入 expected_rev 时，标签在写入期间又变了则不标已同步。"""
++        now = time.time()
++        if synced:
++            if expected_rev is None:
++                cur = self.execute(
++                    "UPDATE files SET xmp_dirty=0,xmp_auto=0,xmp_synced_at=? WHERE id=?",
++                    (now, int(file_id)),
++                )
++            else:
++                cur = self.execute(
++                    "UPDATE files SET xmp_dirty=0,xmp_auto=0,xmp_synced_at=? "
++                    "WHERE id=? AND xmp_rev=?",
++                    (now, int(file_id), int(expected_rev)),
++                )
++        else:
++            cur = self.execute(
++                "UPDATE files SET xmp_dirty=1,xmp_auto=0,xmp_synced_at=NULL WHERE id=?",
++                (int(file_id),),
++            )
++        return cur.rowcount > 0
++
++    def clear_xmp_auto_pending(self, expected_revisions: dict[int, int] | None = None) -> None:
++        """取消自动重试但保留“未同步”标记；修订号变化的新更新仍留在队列。"""
++        pairs = [
++            (int(fid), int(rev))
++            for fid, rev in (expected_revisions or {}).items()
++        ]
++        if pairs:
++            self.executemany(
++                "UPDATE files SET xmp_auto=0 WHERE id=? AND xmp_rev=?",
++                pairs,
++            )
+ 
+     # ---------------- 库根目录 ----------------
+     def add_root(self, path: str | Path, label: str | None = None) -> int:
+@@ -770,13 +885,15 @@
+         return rows + extra
+ 
+     def save_tag(self, name: str, category: str = "other", prompt: str = "",
+-                 auto: int = 1, requires: str = "") -> int:
++                 auto: int = 1, requires: str = "", zh: str | None = None) -> int:
+         """建标签（已存在则更新类型/提示词/前置条件）——所有「新建标签」界面共用的唯一入口。"""
+         name = (name or "").strip()
+         if not name:
+             raise ValueError("标签名不能为空")
+         tid = self.ensure_tag(name, category, prompt or None, auto)
+         self.update_tag(tid, category=category, prompt=prompt or "", auto=auto, requires=requires or "")
++        if zh is not None:
++            self.update_tag(tid, zh=(zh or "").strip())
+         return tid
+ 
+     def mark_reviewed(self, file_ids) -> int:
+diff --git a/app/library.py b/app/library.py
+--- a/app/library.py
++++ b/app/library.py
+@@ -17,6 +17,7 @@
+ from .engines.face import FaceEngine
+ from .engines.wd14 import WD14Tagger
+ from .store import Store
++from .xmp_metadata import XMPError, update_xmp_sidecar, xmp_path_for_image
+ 
+ # 内置的“画风/真人”判断标签（用 CLIP 零样本，默认开启）
+ BUILTIN_TAGS = [
+@@ -555,6 +556,45 @@
+         self.store.refresh_counts()
+         return n
+ 
++    def confirm_all_pending_global(self, progress=None, cancel=None) -> dict:
++        """一键审核：把全库所有待审标签确认通过，并标记对应图片已审核。"""
++        rows = self.store.query(
++            "SELECT file_id, COUNT(*) AS n FROM file_tags "
++            "WHERE status='pending' GROUP BY file_id ORDER BY file_id"
++        )
++        pending_names = [
++            str(r["name"]) for r in self.store.query(
++                "SELECT DISTINCT t.name FROM file_tags ft "
++                "JOIN tags t ON t.id=ft.tag_id WHERE ft.status='pending'"
++            )
++        ]
++        total_files = len(rows)
++        total_tags = sum(int(r["n"]) for r in rows)
++        files_done = tags_done = 0
++        for row in rows:
++            if cancel and cancel():
++                break
++            fid = int(row["file_id"])
++            tags_done += self.store.set_all_pending_status(fid, "confirmed")
++            self.store.execute("UPDATE files SET reviewed=1 WHERE id=?", (fid,))
++            files_done += 1
++            if progress:
++                progress(
++                    f"一键审核 {files_done}/{total_files} 张",
++                    files_done / max(1, total_files),
++                )
++        if pending_names and not (cancel and cancel()):
++            self.update_probes_for_tags(pending_names)
++        self.store.refresh_counts()
++        return {
++            "ok": True,
++            "files": files_done,
++            "tags": tags_done,
++            "total_files": total_files,
++            "total_tags": total_tags,
++            "cancelled": bool(cancel and cancel()),
++        }
++
+     def reject_all_pending(self, file_id: int) -> int:
+         n = self.store.set_all_pending_status(file_id, "rejected")
+         self.store.refresh_counts()
+@@ -1382,6 +1422,109 @@
+             labels = [rating] + [x for x in labels if x != rating]
+         return labels[:max_tags]
+ 
++    @staticmethod
++    def _path_key(path: Path) -> str:
++        return os.path.normcase(os.path.abspath(str(path)))
++
++    @staticmethod
++    def _xmp_sidecars_for_image(image_path: Path | str) -> list[tuple[str, Path]]:
++        """找图片旁边的 XMP：``名字.xmp``，也兼容 ``名字.扩展名.xmp``。"""
++        src = Path(image_path)
++        wanted = (
++            ("stem", f"{src.stem}.xmp"),
++            ("full", f"{src.name}.xmp"),
++        )
++        try:
++            children = [p for p in src.parent.iterdir() if p.is_file()]
++        except OSError:
++            return []
++        out: list[tuple[str, Path]] = []
++        used: set[str] = set()
++        for style, filename in wanted:
++            key = filename.casefold()
++            if key in used:
++                continue
++            match = next((p for p in children if p.name.casefold() == key), None)
++            if match is not None:
++                used.add(key)
++                out.append((style, match))
++        return out
++
++    @classmethod
++    def _xmp_transfer_pairs(cls, src: Path, dst: Path,
++                            sidecars: Sequence[tuple[str, Path]] | None = None
++                            ) -> list[tuple[Path, Path]]:
++        """计算移动/改名后每个 XMP 的目标路径。
++
++        常见的 ``名字.xmp`` 会留在目标图片旁边并继续用 ``名字.xmp``；如果源目录同时
++        有两种 XMP，则保留第二份为 ``名字.扩展名.xmp``，避免互相覆盖。
++        """
++        sidecars = list(sidecars if sidecars is not None
++                        else cls._xmp_sidecars_for_image(src))
++        has_stem = any(style == "stem" for style, _p in sidecars)
++        pairs: list[tuple[Path, Path]] = []
++        for style, sidecar in sidecars:
++            if style == "stem" or not has_stem:
++                target = dst.with_suffix(".xmp")
++            else:
++                target = dst.with_name(f"{dst.name}.xmp")
++            if cls._path_key(sidecar) != cls._path_key(target):
++                pairs.append((sidecar, target))
++        return pairs
++
++    def _transfer_xmp_sidecars(self, src_image: Path, dst_image: Path,
++                               move: bool,
++                               sidecars: Sequence[tuple[str, Path]] | None = None) -> int:
++        """随图片移动/复制它的 XMP；失败时撤销本批已搬动的 XMP。"""
++        pairs = self._xmp_transfer_pairs(src_image, dst_image, sidecars)
++        for _sidecar, target in pairs:
++            if target.exists():
++                raise FileExistsError(f"目标 XMP 已存在：{target.name}")
++        completed: list[tuple[Path, Path]] = []
++        try:
++            for sidecar, target in pairs:
++                if move:
++                    self._move_with_retry(sidecar, target)
++                else:
++                    shutil.copy2(str(sidecar), str(target))
++                completed.append((sidecar, target))
++            return len(completed)
++        except Exception:
++            for sidecar, target in reversed(completed):
++                try:
++                    if move:
++                        self._move_with_retry(target, sidecar)
++                    else:
++                        target.unlink(missing_ok=True)
++                except Exception:
++                    pass
++            raise
++
++    def _transfer_image_with_xmp(self, src: Path, dst: Path, move: bool,
++                                 sidecars: Sequence[tuple[str, Path]] | None = None) -> int:
++        """把图片和旁边的 XMP 当作一组移动/复制，返回搬动的 XMP 数。"""
++        sidecars = list(sidecars if sidecars is not None
++                        else self._xmp_sidecars_for_image(src))
++        if move:
++            self._move_with_retry(src, dst)
++            try:
++                return self._transfer_xmp_sidecars(src, dst, move=True, sidecars=sidecars)
++            except Exception:
++                try:
++                    self._move_with_retry(dst, src)
++                except Exception:
++                    pass
++                raise
++        shutil.copy2(str(src), str(dst))
++        try:
++            return self._transfer_xmp_sidecars(src, dst, move=False, sidecars=sidecars)
++        except Exception:
++            try:
++                dst.unlink(missing_ok=True)
++            except Exception:
++                pass
++            raise
++
+     def apply_disk_names(self, file_ids: Sequence[int],
+                          progress: Callable[[str, float], None] | None = None) -> dict:
+         """按当前标签重命名文件/系列文件夹（tag_storage=filename 时有效）。"""
+@@ -1399,6 +1542,7 @@
+             if r["series_id"]:
+                 continue
+             p = Path(r["path"])
++            sidecars = self._xmp_sidecars_for_image(p)
+             tags = self.disk_tags_for_file(int(r["id"]))
+             base, _ = naming.split_name(p.stem)
+             if not tags and not self.settings.rename_keep_original:
+@@ -1409,12 +1553,32 @@
+                 stem = naming.build_name(base, tags, keep_base=self.settings.rename_keep_original)
+             new_path = p.with_name(stem + p.suffix.lower())
+             k = 2
+-            while new_path.exists() and new_path.resolve() != p.resolve():
++            while (
++                (new_path.exists() and new_path.resolve() != p.resolve())
++                or any(
++                    target.exists()
++                    for _sidecar, target in self._xmp_transfer_pairs(p, new_path, sidecars)
++                )
++            ):
+                 new_path = p.with_name(f"{stem}_{k}{p.suffix.lower()}")
+                 k += 1
+             if new_path != p:
+                 try:
+-                    p.rename(new_path)
++                    moved_sidecars: list[tuple[Path, Path]] = []
++                    try:
++                        for sidecar, target in self._xmp_transfer_pairs(p, new_path, sidecars):
++                            if target.exists():
++                                raise FileExistsError(f"目标 XMP 已存在：{target.name}")
++                            sidecar.rename(target)
++                            moved_sidecars.append((sidecar, target))
++                        p.rename(new_path)
++                    except Exception:
++                        for sidecar, target in reversed(moved_sidecars):
++                            try:
++                                target.rename(sidecar)
++                            except Exception:
++                                pass
++                        raise
+                     self._update_path(int(r["id"]), new_path)
+                     renamed += 1
+                 except OSError as e:
+@@ -1844,6 +2008,231 @@
+             except Exception:
+                 continue
+         return {"written": written, "empty": empty, "total": len(rows)}
++
++    def xmp_tags_for_file(self, file_id: int) -> list[str]:
++        """返回要写进 XMP dc:subject 的已生效标签（中文显示名、分级排第一）。"""
++        rows = self.store.tags_for_file(file_id, statuses=("confirmed",))
++        labels: list[str] = []
++        rating = self.rating_label(file_id)
++        if rating:
++            labels.append(rating)
++        for t in rows:
++            name = str(t["name"] or "")
++            if not name or t["category"] == "rating":
++                continue
++            if name.lower() in DISK_TAG_STOPLIST or name.startswith("_"):
++                continue
++            value = self.disk_label(name, str(t["zh"] or ""))
++            if value and value not in labels:
++                labels.append(value)
++        return labels
++
++    def _renumber_xmp_conflict_group(self, group: Sequence[sqlite3.Row]) -> dict:
++        """把共用主文件名的图片和 XMP 改为 ``名字1/名字2…``。
++
++        先把所有新 XMP 写成（以旧 XMP 为底稿并合并各自标签），全部成功后才重命名
++        图片；任何一步失败都会撤销新 XMP 和已改名的图片，不覆盖旧数据。
++        """
++        ordered = sorted(group, key=lambda row: Path(row["path"]).name.casefold())
++        base = Path(ordered[0]["path"]).stem
++        plans: list[dict] = []
++        consumed: dict[str, Path] = {}
++        seq = 1
++
++        for row in ordered:
++            src = Path(row["path"])
++            shared_xmp = xmp_path_for_image(src)
++            full_xmp = src.with_name(f"{src.name}.xmp")
++            if full_xmp.is_file():
++                seed_path = full_xmp
++            elif shared_xmp.is_file():
++                seed_path = shared_xmp
++            else:
++                seed_path = None
++            seed = seed_path.read_bytes() if seed_path else None
++            if seed_path is not None:
++                consumed[self._path_key(seed_path)] = seed_path
++
++            while True:
++                image_target = src.with_name(f"{base}{seq}{src.suffix}")
++                xmp_target = image_target.with_suffix(".xmp")
++                db_busy = self.store.one(
++                    "SELECT id FROM files WHERE path=?",
++                    (str(image_target.resolve()),),
++                )
++                if (
++                    not image_target.exists()
++                    and not xmp_target.exists()
++                    and db_busy is None
++                ):
++                    break
++                seq += 1
++
++            plans.append({
++                "id": int(row["id"]),
++                "src": src,
++                "image": image_target,
++                "xmp": xmp_target,
++                "seed": seed,
++                "tags": self.xmp_tags_for_file(int(row["id"])),
++            })
++            seq += 1
++
++        written_xmp: list[Path] = []
++        try:
++            for plan in plans:
++                update_xmp_sidecar(
++                    plan["image"],
++                    plan["tags"],
++                    seed_xmp=plan["seed"],
++                )
++                written_xmp.append(plan["xmp"])
++
++            moved: list[dict] = []
++            try:
++                for plan in plans:
++                    plan["src"].rename(plan["image"])
++                    moved.append(plan)
++            except Exception:
++                for plan in reversed(moved):
++                    try:
++                        plan["image"].rename(plan["src"])
++                    except OSError:
++                        pass
++                raise
++
++            updated: list[dict] = []
++            try:
++                for plan in plans:
++                    self._update_path(int(plan["id"]), plan["image"])
++                    updated.append(plan)
++            except Exception:
++                for plan in reversed(updated):
++                    try:
++                        self._update_path(int(plan["id"]), plan["src"])
++                    except Exception:
++                        pass
++                for plan in reversed(moved):
++                    try:
++                        plan["image"].rename(plan["src"])
++                    except OSError:
++                        pass
++                raise
++        except Exception:
++            for target in written_xmp:
++                try:
++                    target.unlink(missing_ok=True)
++                except OSError:
++                    pass
++            raise
++
++        warnings: list[str] = []
++        for old_xmp in consumed.values():
++            if not old_xmp.exists():
++                continue
++            try:
++                old_xmp.unlink()
++            except OSError as e:
++                warnings.append(f"{old_xmp.name}: 旧 XMP 未能移除（{e}）")
++
++        return {
++            "renamed": len(plans),
++            "written": len(plans),
++            "ids": [int(plan["id"]) for plan in plans],
++            "targets": [(plan["src"].name, plan["image"].name) for plan in plans],
++            "warnings": warnings,
++        }
++
++    def export_xmp(self, file_ids: Sequence[int],
++                   progress: Callable[[str, float], None] | None = None,
++                   expected_revisions: dict[int, int] | None = None) -> dict:
++        """给每张图片新建/更新同名 .xmp（如 001.jpg -> 001.xmp）。
++
++        如果同主文件名图片会共用同一个 XMP，则把图片和 XMP 一起加序号，例如
++        ``001.jpg`` / ``001.png`` 改为 ``0011.jpg`` / ``0011.xmp`` 和
++        ``0012.png`` / ``0012.xmp``。
++
++        只把**已生效**标签写入标准 ``dc:subject``；已有 XMP 的其它字段和其它软件
++        写入的关键词会保留。上次由本程序导出的关键词会在更新时先移除，所以标签
++        删除后再次点击按钮，也能从 XMP 中同步删除。
++        """
++        rows = self.store.files_by_ids(file_ids) if file_ids else []
++        created = updated = empty = renamed = 0
++        errors: list[str] = []
++        synced_ids: list[int] = []
++
++        # 同一目录里 001.jpg 和 001.png 都会映射到 001.xmp。遇到这种组合时，
++        # 把图片和 XMP 成对改为 0011.jpg/0011.xmp、0012.png/0012.xmp。
++        groups: dict[str, list[sqlite3.Row]] = {}
++        for r in rows:
++            src = Path(r["path"])
++            if not src.exists():
++                continue
++            target = xmp_path_for_image(src)
++            key = os.path.normcase(os.path.abspath(str(target)))
++            groups.setdefault(key, []).append(r)
++        conflict_groups = [group for group in groups.values() if len(group) > 1]
++        conflict_ids = {
++            int(row["id"]) for group in conflict_groups for row in group
++        }
++
++        total = max(1, len(rows))
++        done = 0
++        for group in conflict_groups:
++            try:
++                res = self._renumber_xmp_conflict_group(group)
++                renamed += int(res.get("renamed", 0))
++                created += int(res.get("written", 0))
++                errors.extend(res.get("warnings") or [])
++                for fid in res.get("ids") or []:
++                    expected = (expected_revisions.get(int(fid))
++                                if expected_revisions is not None else None)
++                    if self.store.set_xmp_sync_state(
++                            int(fid), True, expected_rev=expected):
++                        synced_ids.append(int(fid))
++            except (OSError, XMPError) as e:
++                first = Path(group[0]["path"]).name
++                errors.append(f"{first}: 重名 XMP 处理失败：{e}")
++            for _row in group:
++                done += 1
++                if progress:
++                    progress(f"写入 XMP {done}/{len(rows)}", done / total)
++
++        for r in rows:
++            if int(r["id"]) in conflict_ids:
++                continue
++            src = Path(r["path"])
++            target = xmp_path_for_image(src)
++            try:
++                if not src.exists():
++                    errors.append(f"{src.name}: 图片文件不存在")
++                    continue
++                tags = self.xmp_tags_for_file(int(r["id"]))
++                existed = target.exists()
++                if not existed and not tags:
++                    empty += 1
++                    continue
++                update_xmp_sidecar(src, tags)
++                fid = int(r["id"])
++                expected = (expected_revisions.get(fid)
++                            if expected_revisions is not None else None)
++                if self.store.set_xmp_sync_state(fid, True, expected_rev=expected):
++                    synced_ids.append(fid)
++                if existed:
++                    updated += 1
++                else:
++                    created += 1
++            except (OSError, XMPError) as e:
++                errors.append(f"{src.name}: {e}")
++            finally:
++                done += 1
++                if progress:
++                    progress(f"写入 XMP {done}/{len(rows)}", done / total)
++
++        return {"written": created + updated, "created": created, "updated": updated,
++                "renamed": renamed,
++                "synced_ids": synced_ids,
++                "empty": empty, "errors": errors, "total": len(rows)}
+ 
+     def reorder_series(self, series_id: int, ordered_ids: Sequence[int],
+                        digits: int | None = None, progress=None) -> dict:
+@@ -2671,7 +3060,7 @@
+         同盘移动 = rename，毫秒级；跨盘自动复制后删除。
+         """
+         rows = self.store.files_by_ids(file_ids)
+-        moved, errors, roots_used, renamed = 0, [], set(), 0
++        moved, errors, roots_used, renamed, xmp_files = 0, [], set(), 0, 0
+         names_by_root: dict[int, list[int]] = {}
+         total = max(1, len(rows))
+         for i, r in enumerate(rows):
+@@ -2681,6 +3070,7 @@
+             if not src.exists():
+                 errors.append(f"{src.name}: 文件不存在")
+                 continue
++            sidecars = self._xmp_sidecars_for_image(src)
+             drive = src.drive or (src.anchor or "C:")
+             root_id = self.ensure_library_dir(drive, create=True)
+             if root_id is None:
+@@ -2710,14 +3100,19 @@
+             target_dir.mkdir(parents=True, exist_ok=True)
+             target = target_dir / src.name
+             k = 2
+-            while target.exists():
++            while (
++                target.exists()
++                or any(
++                    xmp_target.exists()
++                    for _sidecar, xmp_target in self._xmp_transfer_pairs(src, target, sidecars)
++                )
++            ):
+                 target = target_dir / f"{src.stem}_{k}{src.suffix}"
+                 k += 1
+             try:
+-                if move:
+-                    self._move_with_retry(src, target)
+-                else:
+-                    shutil.copy2(str(src), str(target))
++                xmp_files += self._transfer_image_with_xmp(
++                    src, target, move=move, sidecars=sidecars
++                )
+                 self._update_path_to_root(int(r["id"]), target, root_path, root_id)
+                 moved += 1
+                 roots_used.add(root_id)
+@@ -2734,7 +3129,7 @@
+         self.store.refresh_counts()
+         dirs = [self.store.one("SELECT path FROM roots WHERE id=?", (i,))["path"] for i in sorted(roots_used)]
+         return {"moved": moved, "renamed": renamed, "roots": sorted(roots_used),
+-                "dirs": dirs, "errors": errors}
++                "dirs": dirs, "xmp_files": xmp_files, "errors": errors}
+ 
+     def _update_path_to_root(self, file_id: int, new_path: Path, root_path: Path, root_id: int | None = None) -> None:
+         rel = str(new_path.relative_to(root_path)).replace("\\", "/")
+diff --git a/app/ui/dialogs.py b/app/ui/dialogs.py
+--- a/app/ui/dialogs.py
++++ b/app/ui/dialogs.py
+@@ -266,14 +266,29 @@
+     """新建/编辑单个标签：名称 + 类型 + CLIP 提示词。"""
+ 
+     def __init__(self, parent=None, name: str = "", category: str = "other", prompt: str = "",
+-                 auto: bool = True, title: str = "新建标签", requires: str = "", store=None):
++                 auto: bool = True, title: str = "新建标签", requires: str = "", store=None,
++                 zh: str = "", show_zh: bool = False):
+         super().__init__(parent)
+         self.store = store
++        self._show_zh = show_zh
+         self.setWindowTitle(title)
+         self.setMinimumWidth(460)
+         form = QFormLayout(self)
+         self.name_edit = QLineEdit(name)
+         form.addRow("标签名", self.name_edit)
++        if show_zh:
++            initial_zh = (zh or "").strip()
++            if not initial_zh and store is not None and name:
++                row = store.one("SELECT zh FROM tags WHERE name=?", (name,))
++                initial_zh = ((row["zh"] if row else "") or "").strip()
++            if not initial_zh and name:
++                from .. import tag_i18n
++                guessed = tag_i18n.label(name.strip().replace(" ", "_"), "")
++                if guessed and guessed.casefold() != name.casefold():
++                    initial_zh = guessed
++            self.zh_edit = QLineEdit(initial_zh)
++            self.zh_edit.setPlaceholderText("可填中文显示名；留空时自动使用内置词典翻译")
++            form.addRow("中文名", self.zh_edit)
+         default_cat = category or "other"
+         if store is not None:
+             from .common import attach_tag_completer, bind_category_filter
+@@ -301,6 +316,12 @@
+         self.name_edit.textChanged.connect(self._guess)
+ 
+     def _guess(self, text: str) -> None:
++        if getattr(self, "_show_zh", False) and not self.zh_edit.text().strip():
++            from .. import tag_i18n
++            normalized = text.strip().replace(" ", "_")
++            guessed = tag_i18n.label(normalized, "") if normalized else ""
++            if guessed and guessed.casefold() != normalized.casefold():
++                self.zh_edit.setText(guessed)
+         if (self.cat.currentData() or "other") == "other" and not self.prompt_edit.text():
+             cat = guess_category(text.strip().replace(" ", "_"), 0)
+             idx = self.cat.findData(cat)
+@@ -308,9 +329,12 @@
+                 self.cat.setCurrentIndex(idx)
+ 
+     def values(self) -> dict:
+-        return {"name": self.name_edit.text().strip(), "category": self.cat.ensure_current(self),
+-                "prompt": self.prompt_edit.text().strip(), "auto": 1 if self.auto_cb.isChecked() else 0,
+-                "requires": self.requires_edit.text().strip()}
++        out = {"name": self.name_edit.text().strip(), "category": self.cat.ensure_current(self),
++               "prompt": self.prompt_edit.text().strip(), "auto": 1 if self.auto_cb.isChecked() else 0,
++               "requires": self.requires_edit.text().strip()}
++        if self._show_zh:
++            out["zh"] = self.zh_edit.text().strip()
++        return out
+ 
+ 
+ class TagManagerDialog(QDialog):
+diff --git a/app/ui/grid.py b/app/ui/grid.py
+--- a/app/ui/grid.py
++++ b/app/ui/grid.py
+@@ -28,6 +28,7 @@
+     pending: int = 0
+     rating: str = ""
+     page_no: int = 0
++    xmp_synced: bool = False
+ 
+     @property
+     def thumb_src(self) -> str:
+@@ -102,6 +103,7 @@
+             lines = [it.name, f"{it.path}"]
+             if it.tags:
+                 lines.append("标签：" + " ".join(it.tags[:60]))
++            lines.append("XMP：" + ("已同步" if it.xmp_synced else "未同步"))
+             return "\n".join(lines)
+         if role == Qt.DecorationRole:
+             self.ensure_thumb(it)
+@@ -150,13 +152,24 @@
+             return self.items[index.row()]
+         return None
+ 
+-    def update_file_tags(self, file_id: int, tags: list[str], manual: bool, rating: str | None = None) -> None:
++    def update_file_tags(self, file_id: int, tags: list[str], manual: bool,
++                         rating: str | None = None, xmp_synced: bool | None = None) -> None:
+         for row, it in enumerate(self.items):
+             if it.file_id == file_id:
+                 it.tags = tags
+                 it.manual = manual
+                 if rating is not None:
+                     it.rating = rating
++                if xmp_synced is not None:
++                    it.xmp_synced = bool(xmp_synced)
++                idx = self.index(row, 0)
++                self.dataChanged.emit(idx, idx)
++
++    def update_xmp_state(self, file_ids: list[int], synced: bool) -> None:
++        wanted = {int(x) for x in file_ids}
++        for row, it in enumerate(self.items):
++            if it.file_id in wanted and it.kind != "series":
++                it.xmp_synced = bool(synced)
+                 idx = self.index(row, 0)
+                 self.dataChanged.emit(idx, idx)
+ 
+@@ -333,6 +346,24 @@
+             f.setPointSizeF(8)
+             painter.setFont(f)
+             painter.drawText(badge, Qt.AlignCenter, f"待审{it.pending}")
++        # XMP 同步角标：绿色对勾=程序内已生效标签已经写入 XMP；
++        # 橙色感叹号=数据库标签改变后尚未写入，或对应 XMP 文件不存在。
++        if it.kind != "series":
++            xmp_badge = QRect(img_rect.right() - 46, img_rect.bottom() - 22, 42, 18)
++            painter.setBrush(
++                QColor(32, 126, 82, 220) if it.xmp_synced
++                else QColor(184, 88, 24, 225)
++            )
++            painter.setPen(Qt.NoPen)
++            painter.drawRoundedRect(xmp_badge, 4, 4)
++            painter.setPen(QColor("#e2ffe9") if it.xmp_synced else QColor("#fff1dc"))
++            f = QFont(painter.font())
++            f.setPointSizeF(7.5)
++            f.setBold(True)
++            painter.setFont(f)
++            painter.drawText(
++                xmp_badge, Qt.AlignCenter, "XMP✓" if it.xmp_synced else "XMP!"
++            )
+         # 旧的分级角标（黑底 + 彩字，半透明盖在新角标上面）已删除，统一用上面那套四色角标
+         if it.page_no:
+             badge = QRect(img_rect.left() + 4, img_rect.bottom() - 44, 52, 18)
+diff --git a/app/ui/main_window.py b/app/ui/main_window.py
+--- a/app/ui/main_window.py
++++ b/app/ui/main_window.py
+@@ -6,7 +6,7 @@
+ import subprocess
+ from pathlib import Path
+ 
+-from PySide6.QtCore import Qt, QTimer, Signal
++from PySide6.QtCore import QItemSelectionModel, Qt, QTimer, Signal
+ from PySide6.QtGui import QAction, QColor
+ from PySide6.QtWidgets import (
+     QCheckBox, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+@@ -42,6 +42,17 @@
+     return categories.label_map(store)
+ 
+ 
++def _row_xmp_synced(row) -> bool:
++    """DB 标记已同步且对应 XMP 文件仍存在，才显示绿色对勾。"""
++    try:
++        return (
++            not bool(row["xmp_dirty"])
++            and Path(row["path"]).with_suffix(".xmp").is_file()
++        )
++    except Exception:
++        return False
++
++
+ class TagPanel(QWidget):
+     """右侧标签面板：批量勾选/取消，添加新标签时可指定类型。"""
+ 
+@@ -62,7 +73,7 @@
+ 
+         add = QHBoxLayout()
+         self.new_tag = QLineEdit()
+-        self.new_tag.setPlaceholderText("新标签…")
++        self.new_tag.setPlaceholderText("新标签（中文或英文）…")
+         self.new_tag.returnPressed.connect(self.add_new_tag)
+         from .common import attach_tag_completer, bind_category_filter
+         attach_tag_completer(self.new_tag, self.store)
+@@ -123,12 +134,13 @@
+ 
+     def show_learning(self, name: str) -> None:
+         """告诉用户这个标签现在“学到了多少”：样本越多越稳。"""
++        shown = self.tag_display(name)
+         tid = self.store.tag_id(name)
+         if not tid:
+             return
+         info = self.library.probe_confidence(tid)
+         if info["n"] == 0:
+-            self.learn_status.setText(f"「{name}」还没有标注样本：现在只靠 CLIP 零样本（可写提示词提升）")
++            self.learn_status.setText(f"「{shown}」还没有标注样本：现在只靠 CLIP 零样本（可写提示词提升）")
+             return
+         bits = [f"已学 {info['n']} 个样本"]
+         if info["region"]:
+@@ -138,7 +150,17 @@
+         if info["extra_threshold"] > 0:
+             bits.append(f"阈值提高 {info['extra_threshold']:.2f} 以保证精度")
+         bits.append("样本 ≥20 后会明显更准")
+-        self.learn_status.setText(f"「{name}」" + "；".join(bits))
++        self.learn_status.setText(f"「{shown}」" + "；".join(bits))
++
++    def tag_display(self, name: str, zh: str = "") -> str:
++        """右侧面板统一显示“中文名（英文规范名）”，没有中文时只显示原名。"""
++        raw = (name or "").strip()
++        if not raw:
++            return ""
++        translated = self.library.disk_label(raw, (zh or "").strip())
++        if not translated or translated.casefold() == raw.casefold():
++            return raw
++        return f"{translated}  ({raw})"
+ 
+     # ---------- 审核相关 ----------
+     def update_pending(self) -> None:
+@@ -201,11 +223,12 @@
+             if row:
+                 dlg = TagEditDialog(self, row["name"], row["category"], row["prompt"] or "",
+                                     bool(row["auto"]), "编辑标签", row["requires"] or "",
+-                                    store=self.store)
++                                    store=self.store, zh=row["zh"] or "", show_zh=True)
+                 if dlg.exec() == dlg.Accepted:
+                     v = dlg.values()
+                     self.store.update_tag(int(row["id"]), category=v["category"], prompt=v["prompt"],
+-                                          auto=v["auto"], requires=v.get("requires", ""))
++                                          auto=v["auto"], requires=v.get("requires", ""),
++                                          zh=v.get("zh", ""))
+                     self.changed.emit(list(self.file_ids))
+                     self.reload()
+         elif act == a_del:
+@@ -235,15 +258,19 @@
+             return
+         own = self.store.tags_for_files(self.file_ids, statuses=("confirmed", "pending"))
+         count: dict[str, tuple[int, str, int]] = {}
++        display_name: dict[str, str] = {}
+         for fid in self.file_ids:
+             for t in own.get(fid, []):
+-                n, cat, pend = count.get(t["name"], (0, t["category"], 0))
+-                count[t["name"]] = (n + 1, cat, pend + (1 if t["status"] == "pending" else 0))
++                name = str(t["name"])
++                n, cat, pend = count.get(name, (0, t["category"], 0))
++                count[name] = (n + 1, cat, pend + (1 if t["status"] == "pending" else 0))
++                display_name.setdefault(name, self.tag_display(name, str(t["zh"] or "")))
+         by_cat: dict[str, list[tuple[str, int]]] = {}
+         needle = self.search.text().strip().lower()
+         pend_map: dict[str, int] = {}
+         for name, (n, cat, pend) in count.items():
+-            if needle and needle not in name.lower():
++            shown = display_name.get(name, name)
++            if needle and needle not in name.lower() and needle not in shown.lower():
+                 continue
+             by_cat.setdefault(cat, []).append((name, n))
+             pend_map[name] = pend
+@@ -252,6 +279,10 @@
+             for t in self.store.list_tags(only_used=True)[:400]:
+                 if t["count"] >= 3 and t["name"] not in count:
+                     by_cat.setdefault(t["category"] + "_all", []).append((t["name"], 0))
++                    display_name.setdefault(
++                        str(t["name"]),
++                        self.tag_display(str(t["name"]), str(t["zh"] or "")),
++                    )
+         cat_order = _cat_order(self.store)
+         for cat in cat_order + [c for c in by_cat if c.endswith("_all")]:
+             items = by_cat.get(cat)
+@@ -266,7 +297,8 @@
+             for name, n in sorted(items, key=lambda x: -x[1]):
+                 pend = pend_map.get(name, 0)
+                 mark = "？" if pend and pend >= n else ""
+-                it = QTreeWidgetItem([f"{mark}{name}" + (f"  ×{n}" if 0 < n < len(self.file_ids) else "")
++                shown = display_name.get(name, name)
++                it = QTreeWidgetItem([f"{mark}{shown}" + (f"  ×{n}" if 0 < n < len(self.file_ids) else "")
+                                       + (f"  待审{pend}" if pend else "")])
+                 it.setData(0, Qt.UserRole, ("tag", name))
+                 it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+@@ -320,14 +352,16 @@
+             self.tagCreated.emit(name)
+         else:                              # 停在「全部（不限分类）」→ 不知道类型，才弹窗问
+             cat = self.new_cat.ensure_current(self)
+-            dlg = TagEditDialog(self, name, cat, title="新建标签（可指定类型）", store=self.store)
++            dlg = TagEditDialog(self, name, cat, title="新建标签（可指定类型）",
++                                store=self.store, show_zh=True)
+             if dlg.exec() != dlg.Accepted:
+                 return
+             v = dlg.values()
+             name = v["name"]
+             if not name:
+                 return
+-            self.store.save_tag(name, v["category"], v["prompt"], v["auto"], v.get("requires", ""))
++            self.store.save_tag(name, v["category"], v["prompt"], v["auto"],
++                                v.get("requires", ""), zh=v.get("zh"))
+             self.tagCreated.emit(name)
+         self.library.add_tags_to_files(self.file_ids, [name], "manual")
+         self.new_tag.clear()
+@@ -342,7 +376,7 @@
+         names = self.library.suggest_tags(self.file_ids)
+         self.suggest.clear()
+         for n in names:
+-            it = QListWidgetItem(n)
++            it = QListWidgetItem(self.tag_display(n))
+             it.setData(Qt.UserRole, n)
+             self.suggest.addItem(it)
+         if not names:
+@@ -457,6 +491,11 @@
+         self.refresh_files()
+         self.start_lan_if_enabled()      # 让平板/手机端能自动发现这台 PC
+         self.load_dlcs()                 # 已启用的扩展包（DLC）注册菜单
++        # 标签变更触发器会把文件放进 xmp_auto 队列；这里定时在后台写入 XMP。
++        self.xmp_auto_timer = QTimer(self)
++        self.xmp_auto_timer.setInterval(800)
++        self.xmp_auto_timer.timeout.connect(self.flush_xmp_auto_queue)
++        self.xmp_auto_timer.start()
+         QTimer.singleShot(900, self.check_unfinished)
+ 
+     # ================================================================= UI
+@@ -476,6 +515,8 @@
+         # 主流程：导入 → 打标 → 审核 → 收录 → 整理
+         act("导入图片…", self.open_import, "像 Lightroom 那样：选源文件夹 → 预览勾选 → 导入到图库（可顺手打标签和自动打标）")
+         act("自动打标", self.run_auto_tag, "对选中图片跑一遍 WD14 + CLIP + 分级识别（分级是必备标签，会自动一起打）")
++        act("一键审核", self.one_click_approve_pending,
++            "自动把全库所有待审的 AI 标签全部确认通过，并标记对应图片为已审核")
+         self.act_review = QAction("审核待定标签", self)
+         self.act_review.triggered.connect(self.open_review)
+         tb.addAction(self.act_review)
+@@ -486,6 +527,8 @@
+         act("合并为系列", self.make_series, "把选中图片合并成一个系列文件夹")
+         act("调整系列顺序…", self.open_series_order, "缩略图拖动排序，保存后按新顺序重命名页码")
+         act("写回文件名", self.write_back, "把标签写入文件名/系列文件夹名")
++        act("写入 XMP", self.write_xmp,
++            "按已生效标签写入 .xmp；主文件名重复时图片和 XMP 一起加序号")
+         act("停止", self.stop_task, "停止当前任务")
+ 
+         # 更多工具：低频/可选流程收进菜单，避免工具栏太长
+@@ -1044,7 +1087,8 @@
+                 tags = [t["name"] for t in self.store.tags_for_file(int(fid))]
+                 items.append(GridItem(kind="image", file_id=int(fid), path=r["path"],
+                                       name=f"{r['name']}   {score:.3f}", rel=r["rel"], mtime=r["mtime"] or 0,
+-                                      tags=tags, manual=bool(r["manual"])))
++                                      tags=tags, manual=bool(r["manual"]),
++                                      xmp_synced=_row_xmp_synced(r)))
+             self.model.set_items(items)
+             self.crumb.setText(f"相似图片（以「{self.similar_mode['label']}」为例）  [{len(items)} 项]")
+             self.status_label.setText("勾选真正相似的图片 → 在右侧添加同一个标签，就等于批量标注了")
+@@ -1063,7 +1107,8 @@
+                                       rel=r["rel"], mtime=r["mtime"] or 0, series_id=int(r["series_id"]) if r["series_id"] else None,
+                                       tags=tags, manual=bool(r["manual"]),
+                                       page_no=int(r["page_no"] or 0), rating=(r["rating"] or ""),
+-                                      regions=rmap.get(fid, 0)))
++                                      regions=rmap.get(fid, 0),
++                                      xmp_synced=_row_xmp_synced(r)))
+             self.model.set_items(items)
+             s = self.store.one("SELECT * FROM series WHERE id=?", (self.current_series,))
+             self.crumb.setText(f"系列：{s['name']}（{len(items)} 页）" if s else "系列")
+@@ -1123,7 +1168,8 @@
+                           cover_path=r["path"] if sid is None else r["path"],
+                           regions=region_counts.get(fid, 0),
+                           pending=sum(1 for x in tags if x.startswith("?")),
+-                          rating=(r["rating"] or ""))
++                          rating=(r["rating"] or ""),
++                          xmp_synced=_row_xmp_synced(r))
+             items.append(it)
+             if sid:
+                 seen_series[sid] = it
+@@ -1180,9 +1226,15 @@
+     def on_tags_changed(self, file_ids: list) -> None:
+         for fid in file_ids:
+             tags = [t["name"] for t in self.store.tags_for_file(int(fid))]
+-            row = self.store.one("SELECT manual FROM files WHERE id=?", (int(fid),))
+-            self.model.update_file_tags(int(fid), tags, bool(row["manual"]) if row else False)
++            row = self.store.one(
++                "SELECT manual,xmp_dirty,path FROM files WHERE id=?", (int(fid),)
++            )
++            self.model.update_file_tags(
++                int(fid), tags, bool(row["manual"]) if row else False,
++                xmp_synced=_row_xmp_synced(row) if row else False,
++            )
+         self.refresh_tags()
++        QTimer.singleShot(40, self.flush_xmp_auto_queue)
+         # 连着的平板/手机立刻能看到这次改动
+         self.lan_bump("tags_changed", file_ids=[int(f) for f in file_ids])
+ 
+@@ -1484,6 +1536,13 @@
+             self.open_preview(row["path"])
+ 
+     def grid_menu(self, pos) -> None:
++        # 右键未选中的图片时先把它设为当前选择，避免菜单操作到之前选中的其它图片。
++        idx = self.grid.indexAt(pos)
++        if idx.isValid() and not self.grid.selectionModel().isSelected(idx):
++            self.grid.selectionModel().setCurrentIndex(
++                idx, QItemSelectionModel.ClearAndSelect
++            )
++            self.update_selection()
+         menu = QMenu(self)
+         n = len(self.selected_ids())
+         a_preview = menu.addAction("浏览模式（大图 + 标签 + 翻页）")
+@@ -1500,6 +1559,7 @@
+         a_import = menu.addAction("收录到图库")
+         a_dup = menu.addAction("查重 / 保留选择")
+         menu.addSeparator()
++        a_delete = menu.addAction("删除选中图片（移入回收站，可还原）")
+         a_reveal = menu.addAction("在资源管理器中显示")
+         a_copy = menu.addAction("复制文件路径")
+         action = menu.exec(self.grid.mapToGlobal(pos))
+@@ -1539,6 +1599,8 @@
+             self.import_to_library()
+         elif action == a_dup:
+             self.open_duplicates()
++        elif action == a_delete:
++            self.delete_selected_images()
+         elif action == a_reveal:
+             ids = self.selected_ids()
+             if ids:
+@@ -1550,6 +1612,74 @@
+             ids = self.selected_ids()
+             rows = self.store.files_by_ids(ids)
+             QApplication.clipboard().setText("\n".join(r["path"] for r in rows))
++
++    def delete_selected_images(self) -> None:
++        """把右键选中的图片及同名 XMP 一起移入回收站，数据库只标记缺失。"""
++        ids = self.expand_ids(self.selected_ids())
++        if not ids:
++            QMessageBox.information(self, "删除图片", "请先选中要删除的图片。")
++            return
++        rows = [r for r in self.store.files_by_ids(ids)
++                if not r["missing"] and Path(r["path"]).exists()]
++        if not rows:
++            QMessageBox.information(self, "删除图片", "选中的图片文件已经不存在。")
++            return
++        if QMessageBox.question(
++                self, "删除图片",
++                f"把选中的 {len(rows)} 张图片及对应 XMP 移入回收站吗？\n\n"
++                "· 图片和同名 XMP 会一起进入 Windows 回收站，可以还原\n"
++                "· 数据库中的标签不会立即永久删除，只会把文件标记为缺失\n"
++                "· 被删除的图片会立即从当前列表隐藏"
++                ) != QMessageBox.Yes:
++            return
++
++        removed: list[int] = []
++        errors: list[str] = []
++        for row in rows:
++            src = Path(row["path"])
++            targets = [src] + [
++                sidecar
++                for _style, sidecar in self.library._xmp_sidecars_for_image(src)
++            ]
++            if self._recycle_paths(targets):
++                removed.append(int(row["id"]))
++            else:
++                errors.append(src.name)
++
++        if removed:
++            ph = ",".join("?" * len(removed))
++            self.store.execute(
++                f"UPDATE files SET missing=1 WHERE id IN ({ph})", removed
++            )
++            series_ids = {
++                int(r["series_id"])
++                for r in self.store.files_by_ids(removed)
++                if r["series_id"]
++            }
++            for sid in series_ids:
++                self.store.update_series_stats(sid)
++            self.store.refresh_counts()
++            self._dir_disk_cache = {}
++            self.refresh_roots()
++            self.refresh_files()
++            self.update_selection()
++            self.update_pending_button()
++            self.status_label.setText(
++                f"已将 {len(removed)} 张图片及对应 XMP 移入回收站（可还原）"
++            )
++
++        if errors:
++            QMessageBox.warning(
++                self, "删除图片",
++                f"已移入回收站 {len(removed)} 张；以下文件未能移入回收站：\n"
++                + "\n".join(errors[:10])
++            )
++        else:
++            QMessageBox.information(
++                self, "删除图片",
++                f"已将 {len(removed)} 张图片及对应 XMP 移入回收站。\n"
++                "可在 Windows 回收站中还原；重新扫描后会恢复数据库索引。"
++            )
+ 
+     # ------------------------------------------------ 任务框架
+     def run_task(self, name: str, fn, on_done=None, on_item=None) -> Task | None:
+@@ -1672,9 +1802,12 @@
+         conf = [t["name"] for t in self.store.tags_for_file(int(fid))]
+         pend = [t["name"] for t in self.store.tags_for_file(int(fid), statuses=("pending",))]
+         all_tags = conf + [f"?{n}" for n in pend]
+-        row = self.store.one("SELECT manual, rating FROM files WHERE id=?", (int(fid),))
++        row = self.store.one(
++            "SELECT manual, rating, xmp_dirty, path FROM files WHERE id=?", (int(fid),)
++        )
+         self.model.update_file_tags(int(fid), all_tags, bool(row["manual"]) if row else False,
+-                                    rating=(row["rating"] if row else ""))
++                                    rating=(row["rating"] if row else ""),
++                                    xmp_synced=_row_xmp_synced(row) if row else False)
+ 
+     # ------------------------------------------------ 任务（带断电续跑）
+     JOB_NAMES = {"wd14": "WD14 打标", "autotag": "自动打标", "clip": "CLIP 打标",
+@@ -1754,6 +1887,62 @@
+         self.launch_job("rating", ids)
+ 
+     # ------------------------------------------------ 审核 / 续跑
++    def one_click_approve_pending(self) -> None:
++        """顶部“一键审核”：自动确认全库所有待审 AI 标签。"""
++        if self.store.pending_summary()["pending_tags"] == 0:
++            QMessageBox.information(self, "一键审核", "现在没有待审核的标签。")
++            return
++
++        def job(progress, cancel, item):
++            return self.library.confirm_all_pending_global(progress, cancel)
++
++        def done(res):
++            self.update_pending_button()
++            self.refresh_tags()
++            self.refresh_files()
++            self.update_selection()
++
++            # 与人工审核完毕走同一套后续流程：刷新系列文件夹名。
++            try:
++                n = self.library.refresh_series_for_files(
++                    [int(r["id"]) for r in self.store.query(
++                        "SELECT DISTINCT file_id AS id FROM file_tags WHERE status='confirmed'"
++                    )]
++                )
++                if n:
++                    self.refresh_roots()
++            except Exception:
++                pass
++
++            # 设置开启“审核完成后自动收录”时，一键审核也遵守该设置。
++            if self.settings.auto_import_after_review and not res.get("cancelled"):
++                try:
++                    ids = [int(r["id"]) for r in self.store.query(
++                        "SELECT DISTINCT f.id FROM files f "
++                        "WHERE f.missing=0 AND COALESCE(f.reviewed,0)=1 "
++                        "AND f.root_id NOT IN (SELECT id FROM roots WHERE is_library=1)"
++                    )]
++                    if ids:
++                        self.library.import_to_library(
++                            ids, progress=None,
++                            subdir=str(getattr(self.settings, "import_subdir", "") or ""),
++                        )
++                        self.refresh_roots()
++                        self.refresh_files()
++                except Exception as exc:
++                    self.status_label.setText(f"自动收录失败：{exc}")
++
++            msg = (f"一键审核完成：已确认 {res.get('tags', 0)} 个标签，"
++                   f"涉及 {res.get('files', 0)} 张图片")
++            if res.get("cancelled"):
++                msg += "\n任务已停止，已处理的部分保持有效。"
++            msg += "\n对应图片正在由后台自动更新 XMP。"
++            self.status_label.setText(msg.splitlines()[0])
++            QMessageBox.information(self, "一键审核", msg)
++            QTimer.singleShot(40, self.flush_xmp_auto_queue)
++
++        self.run_task("一键审核", job, on_done=done)
++
+     def open_review(self) -> None:
+         if self.store.pending_summary()["pending_tags"] == 0:
+             QMessageBox.information(self, "审核", "现在没有待审核的标签。\n（自动打标产生的新标签会先进入待审核队列）")
+@@ -2048,6 +2237,11 @@
+     @staticmethod
+     def _recycle(target: Path) -> bool:
+         """丢进回收站（不直接删）。"""
++        return MainWindow._recycle_paths([target])
++
++    @staticmethod
++    def _recycle_paths(targets: list[Path]) -> bool:
++        """把一组文件一起丢进回收站；同一批次可保证图片与 XMP 一并还原。"""
+         import ctypes
+         from ctypes import wintypes
+ 
+@@ -2057,10 +2251,25 @@
+                         ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
+                         ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+ 
++        paths: list[Path] = []
++        seen: set[str] = set()
++        for target in targets:
++            p = Path(target)
++            if not p.exists():
++                continue
++            key = os.path.normcase(os.path.abspath(str(p)))
++            if key not in seen:
++                seen.add(key)
++                paths.append(p.resolve())
++        if not paths:
++            return False
++
+         FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT = 3, 0x0040, 0x0010, 0x0004
+-        op = SHFILEOPSTRUCTW(None, FO_DELETE, str(target) + "\0\0", None,
++        source = "\0".join(str(p) for p in paths) + "\0\0"
++        op = SHFILEOPSTRUCTW(None, FO_DELETE, source, None,
+                              FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT, False, None, None)
+-        return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0
++        rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
++        return rc == 0 and not bool(op.fAnyOperationsAborted)
+ 
+     def _select_dir(self, target: Path) -> None:
+         """在左树里选中某个绝对路径对应的节点。"""
+@@ -2555,6 +2764,85 @@
+             self.refresh_files()
+ 
+         self.run_task("写回文件名", job, on_done=done)
++
++    def write_xmp(self) -> None:
++        """按已生效标签立即新建/更新 XMP（手动按钮）。"""
++        ids = self.expand_ids(self.selected_ids())
++        if not ids:
++            if QMessageBox.question(
++                    self, "写入 XMP",
++                    f"没有选中图片，是否将当前列表的 {self.model.rowCount()} 项写入同名 .xmp？"
++                    ) != QMessageBox.Yes:
++                return
++            ids = [self.model.items[i].file_id for i in range(self.model.rowCount())]
++        expected = self.store.xmp_revisions(ids)
++
++        def job(progress, cancel, item):
++            return self.library.export_xmp(
++                ids, progress, expected_revisions=expected
++            )
++
++        def done(res):
++            self.store.clear_xmp_auto_pending(expected)
++            synced_ids = [int(x) for x in (res.get("synced_ids") or [])]
++            msg = (f"已写入 {res.get('written', 0)} 个 XMP"
++                   f"（新建 {res.get('created', 0)}，更新 {res.get('updated', 0)}）")
++            if res.get("renamed"):
++                msg += f"\n已为 {res['renamed']} 张重名图片及对应 XMP 加序号"
++            if res.get("empty"):
++                msg += f"\n{res['empty']} 张没有已生效标签且尚无 XMP，已跳过"
++            if res.get("errors"):
++                msg += "\n\n未处理项：\n" + "\n".join(res["errors"][:8])
++                if len(res["errors"]) > 8:
++                    msg += f"\n……另有 {len(res['errors']) - 8} 项"
++            self.status_label.setText(msg.splitlines()[0])
++            if res.get("renamed"):
++                self.refresh_roots()
++                self.refresh_files()
++            elif synced_ids:
++                self.model.update_xmp_state(synced_ids, True)
++            QTimer.singleShot(40, self.flush_xmp_auto_queue)
++            QMessageBox.information(self, "写入 XMP", msg)
++
++        self.run_task("写入 XMP", job, on_done=done)
++
++    def flush_xmp_auto_queue(self) -> None:
++        """把标签变更触发器排队的图片在后台自动写入 XMP。"""
++        if self.task is not None and self.task.isRunning():
++            return
++        expected = self.store.xmp_auto_batch(120)
++        if not expected:
++            return
++        ids = list(expected)
++
++        def job(progress, cancel, item):
++            try:
++                return self.library.export_xmp(
++                    ids, expected_revisions=expected
++                )
++            except Exception:
++                # 真正的异常不能每 0.8 秒无限重试；保持未同步角标，等下次标签
++                # 更新或用户点击“写入 XMP”时再试。
++                self.store.clear_xmp_auto_pending(expected)
++                raise
++
++        def done(res):
++            self.store.clear_xmp_auto_pending(expected)
++            synced_ids = [int(x) for x in (res.get("synced_ids") or [])]
++            if res.get("renamed"):
++                self.refresh_roots()
++                self.refresh_files()
++            elif synced_ids:
++                self.model.update_xmp_state(synced_ids, True)
++            errors = res.get("errors") or []
++            if errors:
++                self.status_label.setText(
++                    f"自动同步 XMP：{len(synced_ids)} 项成功，"
++                    f"{len(errors)} 项失败；可点“写入 XMP”重试"
++                )
++            QTimer.singleShot(40, self.flush_xmp_auto_queue)
++
++        self.run_task("自动同步 XMP", job, on_done=done)
+ 
+     # ------------------------------------------------ 对话框
+     def open_tag_manager(self) -> None:
+@@ -2723,6 +3011,9 @@
+ 
+     # ------------------------------------------------ 关闭
+     def closeEvent(self, event) -> None:
++        timer = getattr(self, "xmp_auto_timer", None)
++        if timer is not None:
++            timer.stop()
+         if self.task is not None and self.task.isRunning():
+             if QMessageBox.question(self, "正在运行任务", "有任务在运行，确定退出吗？") != QMessageBox.Yes:
+                 event.ignore()
+diff --git a/app/ui/review.py b/app/ui/review.py
+--- a/app/ui/review.py
++++ b/app/ui/review.py
+@@ -58,6 +58,8 @@
+         self._reload_dest()
+         self.reload_queue()
+         fit_dialog(self, 1500, 900)
++        # 审核工作台默认全屏，给队列、大图和标签决策区更多空间。
++        self.setWindowState(self.windowState() | Qt.WindowFullScreen)
+ 
+     # ------------------------------------------------------------ UI
+     def _build(self) -> None:
